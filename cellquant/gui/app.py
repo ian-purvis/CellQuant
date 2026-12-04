@@ -1285,6 +1285,8 @@ class CellQuantWindow:
         self.viewer.layers.events.removed.connect(lambda _event: self._release_window_later())
         self.viewer.layers.events.inserted.connect(lambda _event: self._view_box.refresh())
         self.viewer.layers.events.inserted.connect(lambda event: self._view_box.watch_color(event.value))
+        self.viewer.layers.events.inserted.connect(lambda event: self._view_box.add_reset_button(event.value))
+        self.viewer.layers.events.removed.connect(lambda event: self._view_box.reset_buttons.pop(event.value, None))
         self.viewer.layers.events.inserted.connect(lambda event: self._scale_layer(event.value))
         self.viewer.layers.events.inserted.connect(lambda _event: self._view_box.apply_rotation())
         self.viewer.layers.events.removed.connect(lambda _event: self._view_box.refresh())
@@ -3721,6 +3723,7 @@ class ViewBox(QWidget):
         super().__init__()
         self.shell = shell
         self._stacks: dict[str, tuple] = {}  # layer name -> (full stack, contrast limits)
+        self.reset_buttons: dict = {}  # image layer -> its Reset channel display button in napari's layer controls
         self._step = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 4, 6, 4)
@@ -3750,15 +3753,6 @@ class ViewBox(QWidget):
         )
         self.max_projection.toggled.connect(self._toggled)
         layout.addWidget(self.max_projection)
-        self.reset_color = QPushButton("Reset channel display")
-        self.reset_color.setToolTip(
-            "Put the color, contrast limits, opacity, gamma and blending of the selected channels back to how they were "
-            "when the image was loaded (the color saved in the file, gray when it has none). With no channel selected, "
-            "every channel is reset. This changes only what you see."
-        )
-        self.reset_color.clicked.connect(self._reset_channel_color)
-        layout.addWidget(self.reset_color)
-        shell.viewer.layers.selection.events.changed.connect(lambda _event: self.refresh())
         self.measure = QPushButton("Measure…")
         self.measure.setToolTip("Open the Measure window: draw lines or shapes on the image to get length, area and volume, and export them to a CSV.")
         self.measure.clicked.connect(lambda: shell.show_measure())
@@ -3773,21 +3767,44 @@ class ViewBox(QWidget):
             if layer.name in names and layer.name not in _OBJECT_LAYERS and hasattr(layer, "contrast_limits")
         ]
 
-    def _selected_channels(self) -> list:
-        """The selected channel layers; every channel layer when none is selected."""
-
-        selected = self.shell.viewer.layers.selection
-        channels = [layer for layer in self._image_layers() if layer.name in self.shell._channel_defaults and layer.name in self.shell._display_defaults]
-        chosen = [layer for layer in channels if layer in selected]
-        return chosen or channels
-
     def _differs(self, layer) -> bool:
-        defaults = self.shell._display_defaults[layer.name]
-        if getattr(layer.colormap, "name", layer.colormap) != getattr(self.shell._channel_defaults[layer.name], "name", self.shell._channel_defaults[layer.name]):
+        defaults = self.shell._display_defaults.get(layer.name)
+        loaded_color = self.shell._channel_defaults.get(layer.name)
+        if defaults is None or loaded_color is None:
+            return False  # not a channel CellQuant loaded: nothing to go back to
+        if getattr(layer.colormap, "name", layer.colormap) != getattr(loaded_color, "name", loaded_color):
             return True
         if any(getattr(layer, name) != defaults[name] for name in _DISPLAY_SETTINGS):
             return True
         return tuple(layer.contrast_limits) != defaults["contrast_limits"]
+
+    def add_reset_button(self, layer) -> None:
+        """Put **Reset channel display** under napari's controls for an image layer (the controls are made as the layer is added)."""
+
+        if getattr(layer, "_type_string", "") != "image":
+            return
+        try:
+            form = self.shell.viewer.window._qt_viewer.controls.widgets[layer].layout()
+            button = QPushButton("Reset channel display")
+            button.setToolTip(
+                "Put this channel's color, contrast limits, opacity, gamma and blending back to how they were when the image "
+                "was loaded (the color saved in the file, gray when it has none). This changes only what you see."
+            )
+            button.clicked.connect(lambda _checked=False, layer=layer: self._reset_channel(layer))
+            form.addRow(button)
+        except Exception:  # noqa: BLE001 - another napari lays its controls out differently: no button there
+            return
+        self.reset_buttons[layer] = button
+        self._refresh_reset(layer)
+
+    def _refresh_reset(self, layer) -> None:
+        button = self.reset_buttons.get(layer)
+        if button is None:
+            return
+        try:
+            button.setEnabled(self._differs(layer))
+        except RuntimeError:
+            self.reset_buttons.pop(layer, None)  # napari took the controls away with the layer
 
     def watch_color(self, layer) -> None:
         """A change made in napari's layer controls enables the reset button at once."""
@@ -3795,22 +3812,25 @@ class ViewBox(QWidget):
         events = getattr(layer, "events", None)
         for name in ("colormap", "opacity", "gamma", "blending", "contrast_limits"):
             if events is not None and hasattr(events, name):
-                getattr(events, name).connect(lambda _event: self.refresh())
+                getattr(events, name).connect(lambda _event, layer=layer: self._refresh_reset(layer))
 
-    def _reset_channel_color(self) -> None:
-        for layer in self._selected_channels():
-            defaults = self.shell._display_defaults[layer.name]
-            if getattr(layer.colormap, "name", layer.colormap) != getattr(self.shell._channel_defaults[layer.name], "name", self.shell._channel_defaults[layer.name]):
-                layer.colormap = self.shell._channel_defaults[layer.name]
-            _set_layer(layer, **{name: defaults[name] for name in _DISPLAY_SETTINGS})
-            layer.contrast_limits_range = defaults["contrast_limits_range"]
-            layer.contrast_limits = defaults["contrast_limits"]
-        self.refresh()
+    def _reset_channel(self, layer) -> None:
+        defaults = self.shell._display_defaults.get(layer.name)
+        loaded_color = self.shell._channel_defaults.get(layer.name)
+        if defaults is None or loaded_color is None:
+            return
+        if getattr(layer.colormap, "name", layer.colormap) != getattr(loaded_color, "name", loaded_color):
+            layer.colormap = loaded_color
+        _set_layer(layer, **{name: defaults[name] for name in _DISPLAY_SETTINGS})
+        layer.contrast_limits_range = defaults["contrast_limits_range"]
+        layer.contrast_limits = defaults["contrast_limits"]
+        self._refresh_reset(layer)
 
     def refresh(self) -> None:
         try:
             layers = self._image_layers()
-            self.reset_color.setEnabled(any(self._differs(layer) for layer in self._selected_channels()))
+            for layer in list(self.reset_buttons):
+                self._refresh_reset(layer)
             self.max_projection.setEnabled(any(layer.name in self._stacks or layer.data.ndim == 3 for layer in layers))
         except RuntimeError:
             pass  # the window was closed meanwhile
