@@ -9,6 +9,14 @@ REM to this file (opened in Notepad if the install fails).
 set "LOG=%~dp0install_last.log"
 set "EXITCODE=1"
 
+REM If this folder cannot be written to (for example C:\Program Files, or a
+REM folder OneDrive is holding), the log goes to %LOCALAPPDATA%\CellQuant.
+type nul >> "%LOG%" 2>nul
+if errorlevel 1 (
+  if not exist "%LOCALAPPDATA%\CellQuant" mkdir "%LOCALAPPDATA%\CellQuant" >nul 2>nul
+  set "LOG=%LOCALAPPDATA%\CellQuant\install_last.log"
+)
+
 echo.
 echo  CellQuant installer
 echo  -------------------
@@ -34,6 +42,8 @@ set "EXITCODE=%ERRORLEVEL%"
 echo.
 if "%EXITCODE%"=="0" (
   echo  Install finished. Double-click Open CellQuant.bat to start.
+) else if "%EXITCODE%"=="2" (
+  echo  Install stopped so the CellQuant folder can be moved ^(see above^).
 ) else (
   echo  Install did not finish ^(exit code %EXITCODE%^).
   echo  Opening the log in Notepad so the error can be read or copied...
