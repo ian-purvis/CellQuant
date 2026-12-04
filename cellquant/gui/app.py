@@ -257,6 +257,18 @@ def _initial_contrast(layer) -> None:
     layer.iso_threshold = low + (high - low) / 2
 
 
+_DISPLAY_SETTINGS = ("opacity", "gamma", "blending")
+
+
+def _channel_display_state(layer) -> dict:
+    """What the View panel's reset puts back: the display settings a channel layer has as it is loaded."""
+
+    state = {name: getattr(layer, name) for name in _DISPLAY_SETTINGS}
+    state["contrast_limits_range"] = tuple(layer.contrast_limits_range)
+    state["contrast_limits"] = tuple(layer.contrast_limits)
+    return state
+
+
 def enclosed(labels: np.ndarray, label: int) -> np.ndarray | None:
     """Pixels enclosed by the pixels numbered ``label``, in each 2D plane; None when it encloses nothing."""
 
@@ -1126,6 +1138,7 @@ class CellQuantWindow:
         self._other_objects_name: str | None = None  # the layer showing another analysis's objects in step 5 (not a managed layer)
         self._other_objects_data = None  # the labels it shows
         self._channel_defaults: dict[str, object] = {}  # channel layer name -> colormap from the file
+        self._display_defaults: dict[str, dict] = {}  # channel layer name -> its display settings as loaded (see _channel_display_state)
         self._mask_colors_set: dict[str, tuple] = {}  # object layer name -> (colors, layer, colormap) last set
         self._nav_ids: list[str] = []
         self._nav_index = 0
@@ -3168,6 +3181,8 @@ class CellQuantWindow:
                     layer.events.name.disconnect(hook)  # connected again below, for this image's channels
             self._refill_channel_layers(layers, loaded, colormaps, self._channels_shown(record.image_id, len(layers), result))
         self._channel_defaults = {layer.name: colormap for layer, colormap in zip(layers, colormaps, strict=False)}
+        # As loaded: before the contrast remembered for the channel is applied below.
+        self._display_defaults = {layer.name: _channel_display_state(layer) for layer in layers}
         for layer, owner in zip(layers, owners, strict=False):
             self._managed.add(layer.name)
             channel = by_index.get(owner) if owner is not None else None
@@ -3275,7 +3290,7 @@ class CellQuantWindow:
             # What CellQuant keeps about this layer is filed under its name.
             self._managed.discard(label)
             self._managed.add(named)
-            for filed in (self._contrast_hooks, self._name_hooks, self._channel_defaults, self._view_box._stacks):
+            for filed in (self._contrast_hooks, self._name_hooks, self._channel_defaults, self._display_defaults, self._view_box._stacks):
                 if label in filed:
                     filed[named] = filed.pop(label)
             shown["label"] = named
@@ -3735,10 +3750,11 @@ class ViewBox(QWidget):
         )
         self.max_projection.toggled.connect(self._toggled)
         layout.addWidget(self.max_projection)
-        self.reset_color = QPushButton("Reset channel color")
+        self.reset_color = QPushButton("Reset channel display")
         self.reset_color.setToolTip(
-            "Select a channel in the layer list, then press this to put its color back to the one saved in the file "
-            "(gray when the file has none). This changes only what you see."
+            "Put the color, contrast limits, opacity, gamma and blending of the selected channels back to how they were "
+            "when the image was loaded (the color saved in the file, gray when it has none). With no channel selected, "
+            "every channel is reset. This changes only what you see."
         )
         self.reset_color.clicked.connect(self._reset_channel_color)
         layout.addWidget(self.reset_color)
@@ -3758,28 +3774,43 @@ class ViewBox(QWidget):
         ]
 
     def _selected_channels(self) -> list:
+        """The selected channel layers; every channel layer when none is selected."""
+
         selected = self.shell.viewer.layers.selection
-        return [layer for layer in self._image_layers() if layer in selected and layer.name in self.shell._channel_defaults]
+        channels = [layer for layer in self._image_layers() if layer.name in self.shell._channel_defaults and layer.name in self.shell._display_defaults]
+        chosen = [layer for layer in channels if layer in selected]
+        return chosen or channels
+
+    def _differs(self, layer) -> bool:
+        defaults = self.shell._display_defaults[layer.name]
+        if getattr(layer.colormap, "name", layer.colormap) != getattr(self.shell._channel_defaults[layer.name], "name", self.shell._channel_defaults[layer.name]):
+            return True
+        if any(getattr(layer, name) != defaults[name] for name in _DISPLAY_SETTINGS):
+            return True
+        return tuple(layer.contrast_limits) != defaults["contrast_limits"]
 
     def watch_color(self, layer) -> None:
-        """A color picked in napari's layer controls enables the reset button at once."""
+        """A change made in napari's layer controls enables the reset button at once."""
 
         events = getattr(layer, "events", None)
-        if events is not None and hasattr(events, "colormap"):
-            events.colormap.connect(lambda _event: self.refresh())
+        for name in ("colormap", "opacity", "gamma", "blending", "contrast_limits"):
+            if events is not None and hasattr(events, name):
+                getattr(events, name).connect(lambda _event: self.refresh())
 
     def _reset_channel_color(self) -> None:
         for layer in self._selected_channels():
-            layer.colormap = self.shell._channel_defaults[layer.name]
+            defaults = self.shell._display_defaults[layer.name]
+            if getattr(layer.colormap, "name", layer.colormap) != getattr(self.shell._channel_defaults[layer.name], "name", self.shell._channel_defaults[layer.name]):
+                layer.colormap = self.shell._channel_defaults[layer.name]
+            _set_layer(layer, **{name: defaults[name] for name in _DISPLAY_SETTINGS})
+            layer.contrast_limits_range = defaults["contrast_limits_range"]
+            layer.contrast_limits = defaults["contrast_limits"]
         self.refresh()
 
     def refresh(self) -> None:
         try:
             layers = self._image_layers()
-            self.reset_color.setEnabled(any(
-                getattr(layer.colormap, "name", layer.colormap) != getattr(self.shell._channel_defaults[layer.name], "name", self.shell._channel_defaults[layer.name])
-                for layer in self._selected_channels()
-            ))
+            self.reset_color.setEnabled(any(self._differs(layer) for layer in self._selected_channels()))
             self.max_projection.setEnabled(any(layer.name in self._stacks or layer.data.ndim == 3 for layer in layers))
         except RuntimeError:
             pass  # the window was closed meanwhile
