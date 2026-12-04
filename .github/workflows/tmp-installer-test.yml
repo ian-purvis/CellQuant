@@ -5,41 +5,19 @@ on:
 jobs:
   win:
     runs-on: windows-latest
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Helper checks
+      - name: Read-only folder
         shell: powershell
         run: |
           . .\packaging\windows\install_folder.ps1
-          $env:OneDrive = 'C:\Users\x\OneDrive - Univ'
-          foreach ($p in 'C:\Users\x\OneDrive - Univ\Data\CellQuant-main','C:\Users\x\Dropbox\a','C:\Program Files\CellQuant-main','C:\CellQuant-main') {
-            "{0} -> synced={1}" -f $p, (Get-CellQuantSyncedFolderName -Path $p)
-          }
-          Get-CellQuantSourceFolderProblem -Path 'C:\Program Files\CellQuant-main'
-          "Unwritable log fallback:"
-          Resolve-CellQuantLogPath -Wanted 'C:\Windows\System32\install_last.log'
-          "Writable:"
-          Resolve-CellQuantLogPath -Wanted "$env:TEMP\install_last.log"
-      - name: Install from a OneDrive-named folder with stale build leftovers
-        shell: cmd
-        run: |
-          set DEST=C:\Users\runneradmin\OneDrive - Test\Data\CellQuant-main
-          mkdir "%DEST%"
-          xcopy /E /I /Q /Y "%GITHUB_WORKSPACE%" "%DEST%" >nul
-          mkdir "%DEST%\build\bdist.win-amd64\wheel\cellquant-0.0.0.dist-info"
-          mkdir "%DEST%\cellquant.egg-info"
-          echo stale> "%DEST%\cellquant.egg-info\PKG-INFO"
-          cd /d "%DEST%"
-          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\install_windows.ps1 -NonInteractive -Engines cellpose3 -LogPath "%DEST%\install_last.log" -Parent C:\cqenv
-          if errorlevel 1 exit /b 1
-          if exist build (echo build still exists & exit /b 1)
-          if exist cellquant.egg-info (echo egg-info still exists & exit /b 1)
-          echo OK
-      - name: Log written when the folder cannot be written
-        shell: powershell
-        run: |
-          . .\packaging\windows\install_folder.ps1
-          $l = Resolve-CellQuantLogPath -Wanted 'C:\Windows\System32\config\install_last.log'
+          New-Item -ItemType Directory C:\ro | Out-Null
+          icacls C:\ro /deny "Everyone:(OI)(CI)(W,WD,AD,DC)" | Out-Host
+          "writable? " + (Test-CellQuantFolderWritable -Path C:\ro)
+          $l = Resolve-CellQuantLogPath -Wanted 'C:\ro\install_last.log'
+          "fallback: $l"
           if ($l -notlike '*AppData*Local*CellQuant*') { throw "bad fallback $l" }
-          "ok $l"
+          Get-CellQuantSourceFolderProblem -Path C:\ro
+          cmd /c 'type nul >> "C:\ro\install_last.log" 2>nul'
+          "bat test errorlevel: $LASTEXITCODE"
+          if ($LASTEXITCODE -eq 0) { throw 'bat check would not detect read-only' }
