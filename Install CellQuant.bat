@@ -11,7 +11,7 @@ set "EXITCODE=1"
 
 REM If this folder cannot be written to (for example C:\Program Files, or a
 REM folder OneDrive is holding), the log goes to %LOCALAPPDATA%\CellQuant.
-type nul >> "%LOG%" 2>nul
+2>nul type nul >> "%LOG%"
 if errorlevel 1 (
   if not exist "%LOCALAPPDATA%\CellQuant" mkdir "%LOCALAPPDATA%\CellQuant" >nul 2>nul
   set "LOG=%LOCALAPPDATA%\CellQuant\install_last.log"
