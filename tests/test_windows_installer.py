@@ -26,7 +26,7 @@ SCRIPTS = sorted(WINDOWS.glob("*.ps1"))
 
 def test_expected_files_exist():
     names = {path.name for path in SCRIPTS}
-    assert names == {"install_windows.ps1", "launch_cellquant.ps1", "cellquant_env.ps1", "hardware.ps1", "resolve_conda.ps1"}
+    assert names == {"install_windows.ps1", "launch_cellquant.ps1", "cellquant_env.ps1", "hardware.ps1", "resolve_conda.ps1", "install_folder.ps1"}
     for helper in ("probe_torch_cuda.py", "smoke_test.py", "download_models.py"):
         assert (WINDOWS / helper).is_file()
     for path in BATCH_FILES:

@@ -8,7 +8,7 @@ This guide shows the Windows steps; [Mac and Linux](#mac-and-linux) differ only 
 
 ## Install and open
 
-1. In the CellQuant folder, double-click **`Install CellQuant.bat`**. If the computer has no conda, it offers to download and install **Miniforge** (free, about 150 MB, for your user only); press Enter to accept. It then checks the computer and recommends a Cellpose engine:
+1. Keep the CellQuant folder somewhere simple such as `C:\CellQuant-main`, not inside OneDrive or `C:\Program Files` (the installer warns if it is). In the CellQuant folder, double-click **`Install CellQuant.bat`**. If the computer has no conda, it offers to download and install **Miniforge** (free, about 150 MB, for your user only); press Enter to accept. It then checks the computer and recommends a Cellpose engine:
    - **Cellpose-SAM (Cellpose 4)**: most accurate. Best with an NVIDIA GPU.
    - **Classic Cellpose (Cellpose 3)**: lighter. Faster on computers without a GPU.
 
@@ -17,7 +17,7 @@ This guide shows the Windows steps; [Mac and Linux](#mac-and-linux) differ only 
 
 **Success check:** a napari window opens with a **CellQuant** panel on the right. The panel's first tab is **Start**.
 
-If the install fails, it opens `install_last.log` in Notepad. See [When something looks wrong](#when-something-looks-wrong).
+If the install fails, it opens `install_last.log` in Notepad (it is in the CellQuant folder, or in `%LOCALAPPDATA%\CellQuant` when that folder cannot be written to). See [When something looks wrong](#when-something-looks-wrong).
 
 ### Mac and Linux
 
@@ -222,7 +222,7 @@ Open CellQuant, click **Open experiment…**, and choose the results folder. You
 | Symptom | First check |
 |---|---|
 | Installer says conda was not found | Miniforge could not be installed automatically (no internet, or blocked by your organisation). Install Miniforge from https://conda-forge.org/download/, then run `Install CellQuant.bat` again. |
-| Install failed | Read the end of `install_last.log`. Check the internet connection and run the installer again, pressing Enter for the default folder. |
+| Install failed | Read the end of `install_last.log`. If the CellQuant folder is in OneDrive or `C:\Program Files`, copy it to `C:\CellQuant-main` and install from there. Check the internet connection and run the installer again, pressing Enter for the default folder. |
 | Open CellQuant says it is not installed | Run `Install CellQuant.bat` on this computer. Each computer needs its own install. |
 | An image will not open | Use ND2 or TIFF files. Make sure OneDrive files are downloaded (right-click, **Always keep on this device**). Time series are not supported yet. |
 | Channels look gray | The file has no saved channel colors. CellQuant shows gray rather than inventing colors. |
