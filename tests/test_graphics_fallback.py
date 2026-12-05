@@ -116,3 +116,69 @@ def test_one_error_mid_session_only_warns_and_repeats_switch(tmp_path, monkeypat
         assert not graphics.restart_requested
     finally:
         vispy_logger.handlers = handlers
+
+
+def test_failed_draw_pauses_the_viewer_instead_of_raising(monkeypatch):
+    """A draw that keeps failing must not leave the paint: each raised error made napari show a message,
+    which redrew the viewer, which failed again, and the window froze."""
+
+    pytest.importorskip("qtpy")
+    import logging
+
+    from qtpy.QtCore import QTimer
+
+    timers: list[tuple[int, object]] = []
+    monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda ms, callback: timers.append((ms, callback))))
+
+    class _Native:
+        enabled = True
+
+        def setUpdatesEnabled(self, on):  # noqa: N802 - Qt's name
+            self.enabled = on
+
+    class _SceneCanvas:
+        native = _Native()
+        updates = 0
+        fail_with: BaseException | None = None
+
+        def _draw_scene(self):
+            if self.fail_with is not None:
+                raise self.fail_with
+            return "drawn"
+
+        def update(self):
+            self.updates += 1
+
+    canvas = _SceneCanvas()
+    viewer = type("Viewer", (), {"window": type("Window", (), {"_qt_viewer": type("QtViewer", (), {"canvas": type("Canvas", (), {"_scene_canvas": canvas})})})})
+    errors: list[int] = []
+    vispy_logger = logging.getLogger("vispy")
+    filters = list(vispy_logger.filters)
+    try:
+        graphics._guard_drawing(viewer, lambda: errors.append(1))
+        assert canvas._draw_scene() == "drawn"
+
+        canvas.fail_with = _raise_from(r"C:\env\Lib\site-packages\vispy\gloo\gl\_gl2.py", OSError("exception: access violation reading 0x28"))
+        assert canvas._draw_scene() is None  # not raised
+        assert errors == [1] and not canvas.native.enabled and timers[-1][0] == 500
+        timers[-1][1]()  # the pause ends: drawing is tried again
+        assert canvas.native.enabled and canvas.updates == 1
+        canvas._draw_scene()
+        assert errors == [1, 1] and timers[-1][0] == 1000  # still failing: a longer pause
+        timers[-1][1]()
+
+        canvas.fail_with = None
+        assert canvas._draw_scene() == "drawn"
+        canvas.fail_with = _raise_from(r"C:\env\Lib\site-packages\vispy\gloo\gl\_gl2.py", OSError("exception: access violation reading 0x28"))
+        canvas._draw_scene()
+        assert timers[-1][0] == 500  # drawing worked in between: the short pause again
+        timers[-1][1]()
+
+        canvas.fail_with = _raise_from("/env/cellquant/gui/app.py", ValueError("bad value"))
+        with pytest.raises(ValueError):
+            canvas._draw_scene()  # not a graphics error: reported as before
+
+        record = logging.LogRecord("vispy", logging.WARNING, "", 0, "Error drawing visual <Image>", None, None)
+        assert not vispy_logger.filter(record)
+    finally:
+        vispy_logger.filters = filters

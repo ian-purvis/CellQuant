@@ -170,7 +170,7 @@ def launch(experiment_dir: str | Path | None = None) -> None:
     if not drawing_works and graphics.remember_software_graphics():
         print("CellQuant: this computer's graphics cannot draw the viewer. Reopening with software graphics.", flush=True)
         raise SystemExit(graphics.GRAPHICS_EXIT_CODE)
-    graphics.watch_viewer_errors(QApplication.instance())
+    graphics.watch_viewer_errors(QApplication.instance(), viewer)
     window = CellQuantWindow(viewer, experiment_dir)
     errorlog.install_hooks()  # napari may have installed its own hook since; log first, then pass on to it
     napari.run()
