@@ -24,8 +24,18 @@ $ScriptDir = $PSScriptRoot
 $ProjectRoot = Split-Path -Parent (Split-Path -Parent $ScriptDir)
 Set-Location -LiteralPath $ProjectRoot
 
+. (Join-Path $ScriptDir 'install_folder.ps1')
+
 if (-not $LogPath) {
     $LogPath = Join-Path $ProjectRoot 'install_last.log'
+}
+# A folder that cannot be written (for example C:\Program Files) gets its log in
+# %LOCALAPPDATA%\CellQuant instead.
+$WantedLogPath = $LogPath
+try {
+    $LogPath = Resolve-CellQuantLogPath -Wanted $LogPath
+} catch {
+    $LogPath = $WantedLogPath
 }
 try {
     Start-Transcript -LiteralPath $LogPath -Force | Out-Null
@@ -36,6 +46,9 @@ try {
 . (Join-Path $ScriptDir 'resolve_conda.ps1')
 . (Join-Path $ScriptDir 'cellquant_env.ps1')
 . (Join-Path $ScriptDir 'hardware.ps1')
+if ($LogPath -ne $WantedLogPath) {
+    Write-Host "The CellQuant folder cannot be written to, so the install log is here: $LogPath" -ForegroundColor Yellow
+}
 
 function Show-CellQuantInstallMessage {
     param(
@@ -216,20 +229,30 @@ function Install-CellQuantEngine {
 
     # 3. CellQuant, napari and this engine's Cellpose.
     Write-CellQuantStep "  Installing CellQuant, napari and $Label..."
-    $Requirement = "${ProjectRoot}[gui,stats,$Extra]"
+    # Old build\ and *.egg-info folders from an earlier attempt make pip fail.
+    [void](Clear-CellQuantBuildLeftovers -Root $ProjectRoot)
     if ($Dev) {
+        $Requirement = "${ProjectRoot}[gui,stats,$Extra]"
         Invoke-EnvPython -Prefix $Prefix -FailureMessage 'Could not install CellQuant' -PythonArgs @(
             '-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', '--editable', $Requirement
         )
     } else {
-        Invoke-EnvPython -Prefix $Prefix -FailureMessage 'Could not install CellQuant' -PythonArgs @(
-            '-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', $Requirement
-        )
-        # Make sure the copy in the environment matches the project folder, even
-        # when the version number did not change.
-        Invoke-EnvPython -Prefix $Prefix -FailureMessage 'Could not refresh CellQuant' -PythonArgs @(
-            '-m', 'pip', 'install', '--disable-pip-version-check', '--no-deps', '--force-reinstall', $ProjectRoot
-        )
+        # Build from a fresh copy in %TEMP%, so OneDrive, leftovers or missing write
+        # permission in the project folder cannot break the build.
+        $BuildRoot = New-CellQuantBuildCopy -Root $ProjectRoot
+        try {
+            $Requirement = "${BuildRoot}[gui,stats,$Extra]"
+            Invoke-EnvPython -Prefix $Prefix -FailureMessage 'Could not install CellQuant' -PythonArgs @(
+                '-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', $Requirement
+            )
+            # Make sure the copy in the environment matches the project folder, even
+            # when the version number did not change.
+            Invoke-EnvPython -Prefix $Prefix -FailureMessage 'Could not refresh CellQuant' -PythonArgs @(
+                '-m', 'pip', 'install', '--disable-pip-version-check', '--no-deps', '--force-reinstall', $BuildRoot
+            )
+        } finally {
+            Remove-Item -LiteralPath $BuildRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     $Version = Get-EnvPythonOutput -Prefix $Prefix -PythonArgs @('-c', "import importlib.metadata as m; print(m.version('cellpose'))")
@@ -415,6 +438,27 @@ if ($Existing.Count -gt 0) {
     }
 }
 
+# Warn when this folder is synced (OneDrive and so on) or cannot be written to.
+$SourceProblem = $null
+try {
+    $SourceProblem = Get-CellQuantSourceFolderProblem -Path $ProjectRoot
+} catch {
+    $SourceProblem = $null
+}
+if ($SourceProblem) {
+    $Header = @('CellQuant is being installed from this folder:', "  $ProjectRoot", '')
+    Show-CellQuantInstallMessage -Kind Warning -Message ((($Header + $SourceProblem)) -join [Environment]::NewLine)
+    if (-not $NonInteractive) {
+        $Choice = Read-CellQuantChoice -Prompt 'Stop so you can move the folder? [Y/N] (Enter = Y)' -Allowed @('Y', 'N') -Default 'Y'
+        if ($Choice -eq 'Y') {
+            Write-Host 'Stopped. Move the folder, then run Install CellQuant.bat again.'
+            try { Stop-Transcript | Out-Null } catch { }
+            exit 2
+        }
+    }
+    Write-Host 'Continuing. The install uses a temporary build copy, but problems are still possible.' -ForegroundColor Yellow
+}
+
 # Where the environments go.
 $DefaultParent = Get-DefaultCellQuantEnvParent -CondaExe $script:CondaExe
 $SavedParent = $null
@@ -571,6 +615,9 @@ if ($Failures.Count -gt 0) {
         'Common fixes: check the internet connection; run Install CellQuant.bat again',
         'and press Enter for the default folder; on GPU computers, update the NVIDIA driver.'
     )
+    if ($SourceProblem) {
+        $Lines += @('', 'This is likely caused by the folder CellQuant is installed from:', $SourceProblem)
+    }
     if ($EngineTable.Count -gt 0) {
         $Lines += @('', 'The engines listed as installed above can already be used.')
     }
