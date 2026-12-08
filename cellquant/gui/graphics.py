@@ -4,7 +4,9 @@
 OpenGL error (for example an NVIDIA "access violation" in glDrawArrays, or a
 computer with no OpenGL 2 driver), CellQuant writes "software" to that file,
 and the launcher starts the viewer with software OpenGL from then on. Later in a
-session, a single error is only reported; repeated errors switch.
+session, a single error is only reported; repeated errors switch. While drawing
+keeps failing, the viewer pauses and retries with growing gaps, so a broken
+draw cannot keep the window busy reporting errors (it froze).
 Running Install CellQuant.bat again clears the file.
 """
 
@@ -24,6 +26,9 @@ _STARTUP_SECONDS = 60
 # Later, this many separate errors switch the next start to software graphics.
 _REPEATED_ERRORS = 3
 _SAME_ERROR_SECONDS = 2.0
+# After a failed draw the viewer waits this long before drawing again, doubling up to the longest wait.
+_PAUSE_SECONDS = 0.5
+_LONGEST_PAUSE_SECONDS = 8.0
 restart_requested = False
 
 
@@ -103,7 +108,7 @@ def drawing_works(viewer) -> bool:
     return not failed
 
 
-def watch_viewer_errors(app) -> None:
+def watch_viewer_errors(app, viewer=None) -> None:
     """Act on graphics errors after the window opens.
 
     Shortly after opening, nothing can be lost yet: CellQuant closes, and the
@@ -182,3 +187,60 @@ def watch_viewer_errors(app) -> None:
     restart_requested = False
     notification_manager.notification_ready.connect(check_notification)
     logging.getLogger("vispy").addHandler(_VispyErrors(logging.WARNING))
+    if viewer is not None:
+        _guard_drawing(viewer, handle)
+
+
+def _guard_drawing(viewer, on_error) -> None:
+    """Catch a graphics error inside the viewer's draw, so it never leaves the paint.
+
+    Raised out of the paint, each failed draw became a napari error message whose popup and printed
+    traceback made the viewer draw again, which failed again: the window stayed busy and froze. Here
+    a failed draw is counted (on_error), the viewer stops drawing for a moment, then tries again,
+    waiting longer each time it still fails. The rest of the window keeps working.
+    """
+
+    import logging
+
+    from qtpy.QtCore import QTimer
+
+    scene_canvas = getattr(getattr(getattr(viewer, "window", None), "_qt_viewer", None), "canvas", None)
+    scene_canvas = getattr(scene_canvas, "_scene_canvas", scene_canvas)
+    draw_scene = getattr(scene_canvas, "_draw_scene", None)
+    native = getattr(scene_canvas, "native", None)
+    if draw_scene is None or native is None:
+        return
+    state = {"pause": _PAUSE_SECONDS, "paused": False}
+
+    def resume() -> None:
+        state["paused"] = False
+        try:
+            native.setUpdatesEnabled(True)
+            scene_canvas.update()
+        except RuntimeError:
+            pass  # the window was closed meanwhile
+
+    def guarded_draw_scene(*args, **kwargs):
+        try:
+            result = draw_scene(*args, **kwargs)
+        except Exception as exc:
+            if not is_graphics_error(exc):
+                raise
+            if not state["paused"]:
+                state["paused"] = True
+                native.setUpdatesEnabled(False)
+                QTimer.singleShot(int(state["pause"] * 1000), resume)
+                state["pause"] = min(state["pause"] * 2, _LONGEST_PAUSE_SECONDS)
+            logging.getLogger("cellquant.gui").warning("Graphics error while drawing the viewer: %s", exc)
+            on_error()
+            return None
+        state["pause"] = _PAUSE_SECONDS
+        return result
+
+    class _QuietFailedDraws(logging.Filter):
+        # vispy warns "Error drawing visual" before the error reaches the draw above, which reports it.
+        def filter(self, record: logging.LogRecord) -> bool:
+            return not str(record.msg).startswith("Error drawing visual")
+
+    scene_canvas._draw_scene = guarded_draw_scene
+    logging.getLogger("vispy").addFilter(_QuietFailedDraws())
