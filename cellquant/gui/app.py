@@ -1674,6 +1674,7 @@ class CellQuantWindow:
                 and item.measurement in result.objects.columns
                 and not guide.uses_pixel_level(controller.recipe, item)
                 and not guide.uses_overlap(controller.recipe, item)  # its cutoff is a minimum overlap, never a guess from the image
+                and not guide.uses_hand(controller.recipe, item)  # a class set by hand has no cutoff
             }
             if first:
                 updated = controller.update_thresholds(image_id, starting) or result

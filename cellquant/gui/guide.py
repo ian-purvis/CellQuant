@@ -43,6 +43,7 @@ from cellquant.quicksetup import (  # noqa: F401 - used by app.py
     DEFAULT_MIN_OVERLAP,
     DEFAULT_MIN_PERCENT,
     RULE_MEAN,
+    RULE_HAND,
     RULE_OVERLAP,
     RULE_PERCENT,
     MarkerMerge,
@@ -52,6 +53,7 @@ from cellquant.quicksetup import (  # noqa: F401 - used by app.py
     merge_marker_recipe,
     overlap_markers,
     starting_threshold,
+    uses_hand,
     uses_overlap,
     uses_pixel_level,
 )
@@ -743,7 +745,7 @@ class MarkerSetup(QGroupBox):
         if controller is None:
             return
         segmentation = controller.recipe.object_set.segmentation_channel
-        existing = {item.channel for item in controller.recipe.measurements if item.statistic != RULE_OVERLAP}
+        existing = {item.channel for item in controller.recipe.measurements if item.statistic not in (RULE_OVERLAP, RULE_HAND)}
         for channel in controller.experiment.channels:
             if channel.channel_index == segmentation:
                 continue
@@ -1016,7 +1018,7 @@ class MarkerSetup(QGroupBox):
         self._held = None
         if controller is None or not self._has_channel_markers():
             return
-        existing = {item.channel for item in controller.recipe.measurements if item.statistic != RULE_OVERLAP}
+        existing = {item.channel for item in controller.recipe.measurements if item.statistic not in (RULE_OVERLAP, RULE_HAND)}
         ticks = {int(box.property("channel_index")): box.isChecked() for box in self.boxes}
         if not (self._rule_dirty or self._min_dirty or any(on != (index in existing) for index, on in ticks.items())):
             return

@@ -150,6 +150,7 @@ class MeasurementSpec(BaseModel):
         "centroid_y",
         "percent_above",
         "object_overlap",
+        "by_hand",
     ]
     background: BackgroundSpec = Field(default_factory=BackgroundSpec)
     # percent_above only: the percent (0-100) of the region's pixels whose value
@@ -162,6 +163,9 @@ class MeasurementSpec(BaseModel):
     # inside any object of that analysis, in the same image. ``channel`` is then the channel that
     # analysis finds its objects in (for display only; no pixel of it is read).
     objects_from: str | None = None
+    # by_hand: nothing is measured (the value is 0 for every object). It stands behind a class set
+    # by hand: a marker with no cutoff to move, positive only for the objects called by hand
+    # (``ClassificationSpec.cell_calls``). ``channel`` is not read.
 
     @model_serializer(mode="wrap")
     def _drop_unused(self, handler):
@@ -190,6 +194,8 @@ class MeasurementSpec(BaseModel):
                 raise ValueError("Background correction does not apply to 'object_overlap'")
         elif self.objects_from is not None:
             raise ValueError(f"objects_from applies only to 'object_overlap', not '{self.statistic}'")
+        if self.statistic == "by_hand" and self.background.type != "none":
+            raise ValueError("Background correction does not apply to 'by_hand'")
         geometric = {"area", "equivalent_diameter", "centroid_x", "centroid_y"}
         if self.statistic in geometric and self.background.type != "none":
             raise ValueError(
@@ -345,6 +351,18 @@ class Recipe(BaseModel):
     measurements: list[MeasurementSpec] = Field(default_factory=list)
     classifications: list[ClassificationSpec] = Field(default_factory=list)
     reports: list[ReportSpec] = Field(default_factory=list)
+    # Classes set by hand (markers whose measurement is ``by_hand``): False, an object is in one such
+    # class at most, and calling it into a class takes it out of the others; True, the classes are
+    # independent. Decides what a call does, never what was measured, so it is not in the hash.
+    hand_classes_overlap: bool = False
+    # Names the user gave to mixes of markers (``mix_key`` of the positive markers -> name), shown in
+    # steps 5 and 6 and written to exports. Labels only: not in the hash.
+    mix_names: dict[str, str] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def _drop_unused(self, handler):
+        # Left out when unused, so recipes without them read the same in every version.
+        return _without_defaults(handler(self), {"hand_classes_overlap": False, "mix_names": {}})
 
     @model_validator(mode="after")
     def _check_references(self) -> Recipe:
@@ -367,6 +385,12 @@ class Recipe(BaseModel):
 
     def canonical_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
+
+    def hand_class_ids(self) -> list[str]:
+        """Ids of the classes set by hand, in order: the markers whose measurement is ``by_hand``."""
+
+        by_hand = {item.id for item in self.measurements if item.statistic == "by_hand"}
+        return [item.id for item in self.classifications if item.measurement in by_hand]
 
     def for_image(self, image_id: str) -> Recipe:
         """These settings as one image uses them: each marker at that image's cutoff, with only that
@@ -421,6 +445,21 @@ class Recipe(BaseModel):
 # Classification fields that only choose or hold cutoffs (the cutoff an image uses is in "threshold"),
 # and calls made by hand: they change which objects are positive, never what is measured.
 _CUTOFF_CHOICES = ("auto_method", "auto_percent", "image_thresholds", "cutoff_by", "cell_calls")
+
+
+NO_MARKERS = "none"
+
+
+def mix_key(positive_ids, order=None) -> str:
+    """The key of a mix of markers in ``Recipe.mix_names``: the ids of the markers an object is positive
+    for, joined by ``+`` in the settings' order (``order``: every marker id, in that order); ``none``
+    for an object negative for all of them."""
+
+    chosen = [str(item) for item in positive_ids]
+    if order is not None:
+        rank = {str(item): index for index, item in enumerate(order)}
+        chosen = sorted(chosen, key=lambda item: rank.get(item, len(rank)))
+    return "+".join(chosen) if chosen else NO_MARKERS
 
 
 def load_recipe(source: Recipe | dict[str, Any] | str | Path) -> Recipe:

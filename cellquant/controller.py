@@ -54,17 +54,21 @@ from cellquant.pipeline import (
 )
 from cellquant.count_area import outside
 from cellquant.quantify import (
+    BY_HAND,
+    class_names,
     classification_counts,
     hand_call,
     hand_calls,
+    name_key,
     name_reports,
+    named_mix_reports,
     overlap_sources,
     rename_in_expression,
     rename_object_columns,
     rename_recipe_markers,
     report_prefixes,
 )
-from cellquant.recipe import Recipe, load_recipe, save_recipe
+from cellquant.recipe import NO_MARKERS, ClassificationSpec, Recipe, load_recipe, mix_key, save_recipe
 from cellquant.result_cache import ResultCache
 from cellquant.segmentation import MAX_INPUT_CHANNELS, engine_signature, extra_channel_indices
 from cellquant.storage import (
@@ -230,7 +234,9 @@ class AnalysisController:
         self.kept_approvals: list[str] = []  # approved images the last shared cutoff change left on their own
         self._column_cache: dict[tuple[str, str], tuple[tuple, np.ndarray]] = {}
         # Calls by hand per image, newest last: (marker id, that image's calls before), for Undo.
-        self._call_history: dict[str, list[tuple[str, dict]]] = {}
+        # One entry per call by hand: the calls it replaced, [(marker id, calls before)] (a call into a
+        # class set by hand can change several classes at once).
+        self._call_history: dict[str, list[list[tuple[str, dict]]]] = {}
         self._table_paths: dict[str, Path] = {}  # where each image's saved table was found; reset on saving
         self._session_images: OrderedDict[str, LoadedImage] = OrderedDict()
         self._segmentation_ids: dict[str, str] = {}
@@ -505,6 +511,135 @@ class AnalysisController:
             data, recipe_id, choice["channel"], choice["channel_name"], DEFAULT_MIN_OVERLAP if min_overlap is None else float(min_overlap)
         )
 
+    def hand_class_plan(self, *, add: str | None = None, remove: str | None = None, data: dict | None = None):
+        """What adding a class set by hand (``add``: its name) or taking one away (``remove``: its id)
+        does to the settings: a ``quicksetup.MarkerMerge`` (apply ``plan.data`` with set_recipe). ``data``
+        as for ``overlap_marker_plan``."""
+
+        from cellquant.quicksetup import add_hand_class, remove_hand_class
+
+        data = self.recipe.model_dump(mode="json") if data is None else data
+        if add is None:
+            return remove_hand_class(data, str(remove))
+        try:
+            return add_hand_class(data, add)
+        except ValueError as error:
+            raise CellQuantError(str(error)) from error
+
+    def hand_classes(self) -> list[dict]:
+        """The classes set by hand, in order: id, name and how many objects each image has in it
+        (``counts``: image id -> objects called into the class, those of open images checked against
+        their objects)."""
+
+        hand = set(self.recipe.hand_class_ids())
+        rows = []
+        for item in self.recipe.classifications:
+            if item.id not in hand:
+                continue
+            counts = {}
+            for image_id, marks in item.cell_calls.items():
+                result = self.last_results.get(image_id)
+                live = self._live_calls(marks, None if result is None else result.objects)
+                counts[image_id] = sum(1 for positive in live.values() if positive)
+            rows.append({"id": item.id, "name": item.name, "counts": counts})
+        return rows
+
+    def hand_class_overlaps(self) -> int:
+        """Objects, over every image, that are in more than one class set by hand."""
+
+        hand = set(self.recipe.hand_class_ids())
+        seen: dict[tuple[str, str], int] = {}
+        for item in self.recipe.classifications:
+            if item.id in hand:
+                for image_id, marks in item.cell_calls.items():
+                    for key, mark in marks.items():
+                        if mark.get("positive"):
+                            seen[(image_id, str(key))] = seen.get((image_id, str(key)), 0) + 1
+        return sum(1 for count in seen.values() if count > 1)
+
+    def set_hand_classes_overlap(self, overlap: bool) -> list[str]:
+        """Let the classes set by hand overlap, or not. Turning it off leaves each object that is in
+        several classes in the first of them (in the settings' order) and takes it out of the rest;
+        approved images whose counted results change lose their approval (returned, and in
+        ``cleared_approvals``)."""
+
+        overlap = bool(overlap)
+        if overlap == self.recipe.hand_classes_overlap:
+            return []
+        data = self.recipe.model_dump(mode="json")
+        data["hand_classes_overlap"] = overlap
+        changed: set[str] = set()
+        if not overlap:
+            hand = set(self.recipe.hand_class_ids())
+            taken: dict[str, set[str]] = {}
+            for item in data["classifications"]:
+                if item["id"] not in hand:
+                    continue
+                calls = item.get("cell_calls") or {}
+                for image_id in list(calls):
+                    mine = taken.setdefault(image_id, set())
+                    kept = {key: mark for key, mark in calls[image_id].items() if str(key) not in mine}
+                    mine.update(str(key) for key, mark in kept.items() if mark.get("positive"))
+                    if len(kept) != len(calls[image_id]):
+                        changed.add(image_id)
+                    if kept:
+                        calls[image_id] = kept
+                    else:
+                        del calls[image_id]
+        counted = {
+            image_id: _counted_numbers(self.classified_now(image_id))
+            for image_id in changed
+            if self.experiment.image(image_id).processing_status == "approved"
+        }
+        self.set_recipe(data)
+        for image_id in changed:
+            self._call_history.pop(image_id, None)  # an Undo must not bring an overlap back
+        cleared = []
+        for image_id, before in counted.items():
+            if _counted_numbers(self.classified_now(image_id)) != before:
+                cleared.append(image_id)
+            else:
+                self.experiment.image(image_id).approved_settings_sha256 = self._approval_fingerprint(image_id)
+        self._clear_approvals(cleared, "Approval was cleared because an object left a class set by hand.")
+        self.cleared_approvals = cleared
+        return cleared
+
+    def mix_names(self) -> dict[str, str]:
+        """The names given to mixes of markers: ``recipe.mix_key`` of the positive markers -> name."""
+
+        return dict(self.recipe.mix_names)
+
+    def mix_name(self, positive_ids) -> str:
+        """The name of the mix of exactly these positive markers ("" when it has none)."""
+
+        return self.recipe.mix_names.get(mix_key(positive_ids, [item.id for item in self.recipe.classifications]), "")
+
+    def set_mix_name(self, positive_ids, name: str) -> None:
+        """Name the mix of exactly these positive markers (none: the objects negative for all); a blank
+        name takes the name away. A label only: no result and no approval changes."""
+
+        key = mix_key(positive_ids, [item.id for item in self.recipe.classifications])
+        name = " ".join(str(name or "").split())
+        data = self.recipe.model_dump(mode="json")
+        names = dict(data.get("mix_names") or {})
+        if not name:
+            names.pop(key, None)
+        else:
+            if any(other.casefold() == name.casefold() for mix, other in names.items() if mix != key):
+                raise CellQuantError(f"Another mix is already named {name}.")
+            names[key] = name
+        data["mix_names"] = names
+        self.set_recipe(data)
+
+    def class_rows(self, image_id: str) -> list[dict]:
+        """This image's named mixes of markers, one row each: name, count, denominator_count, percent
+        (see ``quantify.named_mix_reports``). Empty when no mix has a name or the image has no result."""
+
+        result = self.last_results.get(image_id)
+        if result is None or not self.recipe.mix_names:
+            return []
+        return named_mix_reports(result.objects, list(self.recipe.classifications), self.recipe.mix_names)
+
     def add_reverse_overlap_marker(self, recipe_id: str, min_overlap: float | None = None) -> bool:
         """Give another analysis the same kind of marker the other way round: its objects compared with
         this analysis's objects. Its settings file is changed; the active analysis is not. False when it
@@ -604,21 +739,56 @@ class AnalysisController:
             recipe = self.recipe
         wanted = [item.model_dump(mode="json") for item in recipe.classifications]
         stored = result.provenance.get("classification_definitions")
-        if stored == wanted or not _kept_but_cutoffs(stored, wanted):
+        if stored == wanted:
             return result
-        if any(item.measurement not in result.objects.columns for item in recipe.classifications):
+        # A class set by hand reads no pixel: one added since the result was saved needs no measuring.
+        by_hand = set(recipe.hand_class_ids())
+        if not _kept_but_cutoffs(stored, [item for item in wanted if item["id"] not in by_hand]):
             return result
-        return self._reclassified(result, recipe)
+        synced = self._with_hand_classes(result, recipe)
+        if any(item.measurement not in synced.objects.columns for item in recipe.classifications):
+            return result
+        return self._reclassified(synced, recipe, reports=synced is not result)
 
     @staticmethod
-    def _reclassified(result: ImageResult, recipe: Recipe) -> ImageResult:
+    def _with_hand_classes(result: ImageResult, recipe: Recipe) -> ImageResult:
+        """The result with the measurement column of each class set by hand that these settings have and
+        it lacks (0 for every object, as measuring writes it), and without the column of a class these
+        settings no longer have. Nothing is read from the image."""
+
+        wanted = [item for item in recipe.measurements if item.statistic == BY_HAND]
+        definitions = result.provenance.get("measurement_definitions")
+        saved = [item for item in definitions or [] if isinstance(item, dict) and item.get("statistic") == BY_HAND]
+        missing = [item for item in wanted if item.id not in result.objects.columns]
+        stale = [str(item.get("id")) for item in saved if str(item.get("id")) not in {entry.id for entry in wanted}]
+        if not missing and not stale:
+            return result
+        objects = result.objects.drop(columns=[column for column in stale if column in result.objects.columns])
+        for item in missing:
+            objects[item.id] = 0.0
+        added = [item.model_dump(mode="json") for item in missing]
+        provenance = dict(result.provenance)
+        if isinstance(definitions, list):
+            provenance["measurement_definitions"] = [item for item in definitions if not (isinstance(item, dict) and item.get("id") in stale)] + added
+        settings = provenance.get("recipe")
+        if isinstance(settings, dict):
+            kept = [item for item in settings.get("measurements", []) if not (isinstance(item, dict) and item.get("id") in stale)]
+            provenance["recipe"] = {**settings, "measurements": kept + added}
+        return dataclasses.replace(result, objects=objects, provenance=provenance)
+
+    @staticmethod
+    def _reclassified(result: ImageResult, recipe: Recipe, *, reports: bool = False) -> ImageResult:
         """Classified at the recipe's cutoffs. The provenance keeps the settings the objects were found
-        and measured with; only its markers change, so different settings still show as mixed."""
+        and measured with; only its markers change, so different settings still show as mixed.
+        ``reports``: a class set by hand was added or taken away, which changes the result rows with it:
+        the provenance takes the recipe's result rows too (they are what the summary was counted with)."""
 
         updated = reclassify_result(result, recipe)
         saved = result.provenance.get("recipe")
         if isinstance(saved, dict):
             merged = {**saved, "classifications": [item.model_dump(mode="json") for item in recipe.classifications]}
+            if reports:
+                merged["reports"] = [item.model_dump(mode="json") for item in recipe.reports]
             updated.provenance["recipe"] = merged
             try:
                 updated.provenance["recipe_sha256"] = load_recipe(merged).content_hash()
@@ -849,7 +1019,7 @@ class AnalysisController:
 
         recipe = recipe or self.recipe
         channels = {item.channel_index: item for item in self.experiment.channels}
-        reads = {item.id: int(item.channel) for item in recipe.measurements}
+        reads = {item.id: int(item.channel) for item in recipe.measurements if item.statistic != BY_HAND}  # a class set by hand reads no channel
         names = {}
         for item in recipe.classifications:
             channel = channels.get(reads.get(item.measurement))
@@ -870,7 +1040,7 @@ class AnalysisController:
 
         recipe = recipe or self.recipe
         channels = {item.channel_index: item for item in self.experiment.channels}
-        reads = {item.id: int(item.channel) for item in recipe.measurements}
+        reads = {item.id: int(item.channel) for item in recipe.measurements if item.statistic != BY_HAND}
         reads.update({item.id: reads.get(item.measurement) for item in recipe.classifications})
         taken = set(reads)
         ids: dict[str, str] = {}
@@ -980,6 +1150,9 @@ class AnalysisController:
         if not self.recipe.recipe_id:
             self.recipe.recipe_id = self.experiment.recipe_id or f"recipe_{self.experiment.experiment_id[-8:]}"
         self.recipe.software_version = self.recipe.software_version or __version__
+        known = {item.id for item in self.recipe.classifications}
+        for key in [key for key in self.recipe.mix_names if key != NO_MARKERS and not set(key.split("+")) <= known]:
+            del self.recipe.mix_names[key]  # a mix of markers these settings no longer have
 
     def duplicate_recipe(self, name: str) -> Recipe:
         """A new analysis with a copy of these settings, made active. The current analysis is kept."""
@@ -1341,9 +1514,12 @@ class AnalysisController:
         known = {item["id"]: item for item in data["classifications"]}
         approved = [record.image_id for record in self.experiment.images if record.processing_status in ("approved", "reviewed")]
         kept = set()
+        by_hand = set(self.recipe.hand_class_ids())
         for classification_id, threshold in thresholds.items():
             if classification_id not in known:
                 raise KeyError(classification_id)
+            if classification_id in by_hand:
+                continue  # a class set by hand has no cutoff to move
             stored = known[classification_id].setdefault("image_thresholds", {})
             if this_image_only:
                 stored[image_id] = float(threshold)
@@ -1367,10 +1543,12 @@ class AnalysisController:
 
         data = self.recipe.model_dump(mode="json")
         known = {item["id"]: item for item in data["classifications"]}
+        by_hand = set(self.recipe.hand_class_ids())
         for classification_id, threshold in thresholds.items():
             if classification_id not in known:
                 raise KeyError(classification_id)
-            known[classification_id]["threshold"] = float(threshold)
+            if classification_id not in by_hand:
+                known[classification_id]["threshold"] = float(threshold)
         self.set_recipe(data)
         self.kept_approvals, self.cleared_approvals = [], []
         return self.classified_now(image_id)
@@ -1383,7 +1561,8 @@ class AnalysisController:
         if result is None:
             return False
         with self._image_settings(self.experiment.image(image_id)):
-            wanted = {item.measurement for item in self.recipe.classifications}
+            by_hand = set(self.recipe.hand_class_ids())  # nothing to measure: see _with_hand_classes
+            wanted = {item.measurement for item in self.recipe.classifications if item.id not in by_hand}
         return not wanted <= set(result.objects.columns)
 
     def measure_markers(self, image_id: str) -> ImageResult:
@@ -1393,6 +1572,18 @@ class AnalysisController:
         prior = self.recall(image_id, measure=False)
         if prior is None:
             raise CellQuantError("Run this image first.")
+        if self.recipe.hand_class_ids() and image_id not in self._session_images:
+            # Only classes set by hand were added or taken away: there is nothing to read from the image.
+            current = self.classified_now(image_id)
+            with self._image_settings(record):
+                measured = [item.model_dump(mode="json") for item in self.recipe.measurements]
+                called = [item.model_dump(mode="json") for item in self.recipe.classifications]
+            if (
+                current is not None
+                and current.provenance.get("measurement_definitions") == measured
+                and current.provenance.get("classification_definitions") == called
+            ):
+                return current
         if image_id not in self._session_images:
             progress.update("Reading the image file")
             with self._image_settings(record):
@@ -1415,9 +1606,10 @@ class AnalysisController:
         wanted = [item.model_dump(mode="json") for item in recipe.classifications]
         if result.provenance.get("classification_definitions") == wanted:
             return result
-        if any(item.measurement not in result.objects.columns for item in recipe.classifications):
+        synced = self._with_hand_classes(result, recipe)
+        if any(item.measurement not in synced.objects.columns for item in recipe.classifications):
             return result
-        result = self._reclassified(result, recipe)
+        result = self._reclassified(synced, recipe, reports=synced is not result)
         self.last_results[image_id] = result
         return result
 
@@ -1502,6 +1694,7 @@ class AnalysisController:
     def set_auto_method(self, classification_id: str, method: str, percent: float | None = None) -> None:
         """Remember how this marker's automatic cutoff is found. No cutoff changes."""
 
+        self._needs_cutoff(classification_id)
         data = self.recipe.model_dump(mode="json")
         item = next(item for item in data["classifications"] if item["id"] == classification_id)
         item["auto_method"] = method
@@ -1562,6 +1755,7 @@ class AnalysisController:
 
         from cellquant.quicksetup import auto_threshold
 
+        self._needs_cutoff(classification_id)
         item = next(item for item in self.recipe.classifications if item.id == classification_id)
         if this_image_only:
             usable = not self.is_pending(image_id) and self._marker_column(image_id, item.measurement) is not None
@@ -1672,41 +1866,97 @@ class AnalysisController:
             return {}
         return hand_calls(item.calls_for(image_id), result.objects)
 
+    def is_hand_class(self, classification_id: str) -> bool:
+        """True for a class set by hand: no channel is read and it has no cutoff."""
+
+        return classification_id in self.recipe.hand_class_ids()
+
+    def _needs_cutoff(self, classification_id: str) -> None:
+        if self.is_hand_class(classification_id):
+            name = next(item.name for item in self.recipe.classifications if item.id == classification_id)
+            raise CellQuantError(f"{name} is set by hand: it has no cutoff.")
+
     def call_cells(
         self, image_id: str, classification_id: str, object_ids, positive: bool | None
     ) -> ImageResult | None:
         """Call these objects positive or negative for the marker by hand; None gives them back to the
         cutoff. Only this image changes, and no cutoff moves. One Undo (``undo_cell_calls``) takes the
-        whole call back. An approval is cleared only when the counted results change."""
+        whole call back. An approval is cleared only when the counted results change.
+
+        For a class set by hand, positive puts the objects in the class (``set_cell_class``); negative
+        and None both take them out of it."""
+
+        if self.is_hand_class(classification_id):
+            if positive:
+                return self.set_cell_class(image_id, classification_id, object_ids)
+            return self._change_calls(image_id, {classification_id: (object_ids, None)})
+        return self._change_calls(image_id, {classification_id: (object_ids, positive)})
+
+    def set_cell_class(self, image_id: str, class_id: str | None, object_ids) -> ImageResult | None:
+        """Put these objects in a class set by hand; None takes them out of every such class. Unless the
+        classes can overlap (``recipe.hand_classes_overlap``), the objects leave the other classes set by
+        hand in the same step. Markers with a cutoff are not touched. One Undo takes it all back."""
+
+        hand = self.recipe.hand_class_ids()
+        if class_id is not None and class_id not in hand:
+            raise CellQuantError("That is not a class set by hand.")
+        ids = [int(value) for value in object_ids]
+        if class_id is None:
+            changes = {other: (ids, None) for other in hand}
+        else:
+            changes = {class_id: (ids, True)}
+            if not self.recipe.hand_classes_overlap:
+                changes |= {other: (ids, None) for other in hand if other != class_id}
+        return self._change_calls(image_id, changes)
+
+    def _change_calls(self, image_id: str, changes: dict[str, tuple]) -> ImageResult | None:
+        """Change the calls by hand of several markers at once (marker id -> (object ids, positive or
+        None)), as one step for Undo."""
 
         result = self.classified_now(image_id)
         if result is None:
             raise CellQuantError("Run this image first.")
         data = self.recipe.model_dump(mode="json")
         known = {item["id"]: item for item in data["classifications"]}
-        if classification_id not in known:
-            raise KeyError(classification_id)
-        stored = known[classification_id].setdefault("cell_calls", {})
-        before = dict(stored.get(image_id, {}))
-        calls = dict(before)
         rows = result.objects.drop_duplicates("object_id").set_index("object_id", drop=False)
-        for object_id in sorted({int(value) for value in object_ids}):
-            if positive is None:
-                calls.pop(str(object_id), None)
-            elif object_id in rows.index:
-                calls[str(object_id)] = hand_call(rows.loc[object_id], positive)
-        if calls == before:
+        replaced, changed = [], {}
+        for classification_id, (object_ids, positive) in changes.items():
+            if classification_id not in known:
+                raise KeyError(classification_id)
+            before = dict((known[classification_id].get("cell_calls") or {}).get(image_id, {}))
+            calls = dict(before)
+            for object_id in sorted({int(value) for value in object_ids}):
+                if positive is None:
+                    calls.pop(str(object_id), None)
+                elif object_id in rows.index:
+                    calls[str(object_id)] = hand_call(rows.loc[object_id], positive)
+            if calls != before:
+                replaced.append((classification_id, before))
+                changed[classification_id] = calls
+        if not changed:
             return result
-        self._call_history.setdefault(image_id, []).append((classification_id, before))
-        return self._set_calls(image_id, classification_id, data, calls)
+        self._call_history.setdefault(image_id, []).append(replaced)
+        return self._set_calls(image_id, data, changed)
 
     def clear_cell_calls(self, image_id: str, classification_id: str) -> ImageResult | None:
-        """Give every object of this image back to the cutoff for the marker. One Undo brings the calls back."""
+        """Give every object of this image back to the cutoff for the marker (for a class set by hand:
+        empty the class). One Undo brings the calls back."""
 
         item = next((item for item in self.recipe.classifications if item.id == classification_id), None)
         if item is None:
             raise KeyError(classification_id)
         return self.call_cells(image_id, classification_id, [int(key) for key in item.calls_for(image_id)], None)
+
+    def clear_all_cell_calls(self, image_id: str) -> ImageResult | None:
+        """Take back every call by hand made on this image, for every marker and class. One Undo brings
+        them back."""
+
+        changes = {
+            item.id: ([int(key) for key in item.calls_for(image_id)], None)
+            for item in self.recipe.classifications
+            if item.calls_for(image_id)
+        }
+        return self._change_calls(image_id, changes) if changes else self.last_results.get(image_id)
 
     def undo_cell_calls(self, image_id: str) -> ImageResult | None:
         """Take back the last call by hand made on this image."""
@@ -1714,12 +1964,12 @@ class AnalysisController:
         history = self._call_history.get(image_id)
         if not history:
             return self.last_results.get(image_id)
-        classification_id, before = history.pop()
         data = self.recipe.model_dump(mode="json")
-        known = {item["id"]: item for item in data["classifications"]}
-        if classification_id not in known:
+        known = {item["id"] for item in data["classifications"]}
+        calls = {classification_id: before for classification_id, before in history.pop() if classification_id in known}
+        if not calls:
             return self.last_results.get(image_id)
-        return self._set_calls(image_id, classification_id, data, before)
+        return self._set_calls(image_id, data, calls)
 
     def can_undo_cell_calls(self, image_id: str) -> bool:
         return bool(self._call_history.get(image_id))
@@ -1732,17 +1982,20 @@ class AnalysisController:
             return {int(key): bool(mark.get("positive")) for key, mark in marks.items()}
         return hand_calls(marks, objects)
 
-    def _set_calls(self, image_id: str, classification_id: str, data: dict, calls: dict) -> ImageResult | None:
+    def _set_calls(self, image_id: str, data: dict, changed: dict[str, dict]) -> ImageResult | None:
+        """Store this image's calls by hand (marker id -> its calls) in ``data`` and make it the settings."""
+
         current = self.last_results.get(image_id)
-        if calls and current is not None:
-            # Calls whose object moved or was deleted are dropped, not kept in the settings.
-            live = hand_calls(calls, current.objects)
-            calls = {key: mark for key, mark in calls.items() if int(key) in live}
-        stored = next(item for item in data["classifications"] if item["id"] == classification_id).setdefault("cell_calls", {})
-        if calls:
-            stored[image_id] = calls
-        else:
-            stored.pop(image_id, None)
+        for classification_id, calls in changed.items():
+            if calls and current is not None:
+                # Calls whose object moved or was deleted are dropped, not kept in the settings.
+                live = hand_calls(calls, current.objects)
+                calls = {key: mark for key, mark in calls.items() if int(key) in live}
+            stored = next(item for item in data["classifications"] if item["id"] == classification_id).setdefault("cell_calls", {})
+            if calls:
+                stored[image_id] = calls
+            else:
+                stored.pop(image_id, None)
         counted = _counted_numbers(self.last_results.get(image_id))
         self.set_recipe(data)
         result = self.classified_now(image_id)
@@ -1760,6 +2013,7 @@ class AnalysisController:
         Without ``include_approved``, approved images keep the cutoff they were approved with (as their
         own, see ``kept_approvals``). Approved images whose percent positive changes lose their approval."""
 
+        self._needs_cutoff(classification_id)
         before = self.recipe
         data = self.recipe.model_dump(mode="json")
         stored = next(entry for entry in data["classifications"] if entry["id"] == classification_id)
@@ -1780,6 +2034,7 @@ class AnalysisController:
     def set_cutoff_by(self, classification_id: str, mode: str) -> None:
         """Set this marker's cutoff with the slider ("slider") or with clicked examples ("examples")."""
 
+        self._needs_cutoff(classification_id)
         data = self.recipe.model_dump(mode="json")
         stored = next(entry for entry in data["classifications"] if entry["id"] == classification_id)
         stored["cutoff_by"] = mode
@@ -1802,6 +2057,7 @@ class AnalysisController:
 
         from cellquant.cutoff_examples import current_examples, load_examples, mark, save_examples
 
+        self._needs_cutoff(classification_id)
         result = self.last_results.get(image_id) or self.recall(image_id)
         if result is None:
             raise CellQuantError("Run this image first.")
@@ -2304,8 +2560,35 @@ class AnalysisController:
                 for prefix in report_prefixes(frame.columns):
                     for column in (f"{prefix}_numerator", f"{prefix}_denominator_expression"):
                         frame[column] = frame[column].map(lambda text: rename_in_expression(text, ids))
-            frames.append(frame)
+            frames.append(self._with_named_mixes(frame, item, ids))
         return pd.concat(frames, ignore_index=True)
+
+    def _with_named_mixes(self, frame: pd.DataFrame, result: ImageResult, ids: dict[str, str]) -> pd.DataFrame:
+        """An image's exported summary row with one result row per named mix of markers
+        (``<name>_count``, ``<name>_percent``…: the objects in exactly that mix, among all counted objects)."""
+
+        rows = named_mix_reports(result.objects, list(self.recipe.classifications), self.recipe.mix_names)
+        if not rows or len(frame) != 1:
+            return frame
+        frame = frame.copy()
+        taken = {str(column) for column in frame.columns}
+        for row in rows:
+            base = key = name_key(row["name"])
+            counter = 2
+            while any(f"{key}{suffix}" in taken for suffix in ("_count", "_percent", "_denominator", "_numerator", "_denominator_expression")):
+                key = f"{base}_{counter}"
+                counter += 1
+            values = {
+                f"{key}_count": row["count"],
+                f"{key}_percent": row["percent"],
+                f"{key}_denominator": row["denominator_count"],
+                f"{key}_numerator": rename_in_expression(row["numerator"], ids),
+                f"{key}_denominator_expression": row["denominator"],
+            }
+            for column, value in values.items():
+                frame[column] = [value]
+                taken.add(column)
+        return frame
 
     def named_objects(self, results: list[ImageResult]) -> pd.DataFrame:
         """One row per object, as exports write it: where a channel was renamed after its marker was
@@ -2321,7 +2604,15 @@ class AnalysisController:
                 if isinstance(entry, dict)
             ]
             names = [(name, current.get(marker, name)) for marker, name in saved]
-            frames.append(rename_object_columns(item.objects, ids, names))
+            objects = item.objects
+            markers = [spec.id for spec in self.recipe.classifications]
+            if self.recipe.mix_names and all(marker in objects.columns for marker in markers):
+                objects = objects.copy()
+                position = objects.columns.get_loc("phenotype") + 1 if "phenotype" in objects.columns else len(objects.columns)
+                objects.insert(position, "class_name", class_names(objects, markers, self.recipe.mix_names))
+            # A class set by hand has nothing measured: its column of zeros is not exported.
+            empty = [spec.id for spec in self.recipe.measurements if spec.statistic == BY_HAND and spec.id in objects.columns]
+            frames.append(rename_object_columns(objects.drop(columns=empty) if empty else objects, ids, names))
         return pd.concat(frames, ignore_index=True)
 
     def _settings_versions(self, results: list[ImageResult]) -> set:

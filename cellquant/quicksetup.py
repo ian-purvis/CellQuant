@@ -19,6 +19,11 @@ RULE_PERCENT = "percent_above"
 # A marker of another kind, beside the channel markers: positive when enough of the object lies inside
 # an object another analysis of the same images found (see ``add_overlap_marker``).
 RULE_OVERLAP = "object_overlap"
+# A class set by hand, beside the markers: nothing is measured and there is no cutoff; an object is in
+# the class only when the user puts it there (see ``add_hand_class``).
+RULE_HAND = "by_hand"
+# The cutoff a class set by hand carries: its measurement is 0 for every object, so no object passes it.
+HAND_CUTOFF = 0.5
 DEFAULT_MIN_PERCENT = 50.0
 DEFAULT_MIN_OVERLAP = 50.0
 
@@ -210,8 +215,8 @@ def merge_marker_recipe(
 
     def channel_of(call: dict) -> int | None:
         spec = by_id.get(call["measurement"])
-        if spec is None or spec.get("statistic") == RULE_OVERLAP:
-            return None  # a marker called by overlap belongs to no channel tick box
+        if spec is None or spec.get("statistic") in (RULE_OVERLAP, RULE_HAND):
+            return None  # a marker called by overlap, or a class set by hand, belongs to no channel tick box
         return int(spec["channel"])
 
     wanted = {int(index): name for index, name in chosen}
@@ -286,7 +291,7 @@ def merge_marker_recipe(
         result.new_ids.append(call["id"])
 
     # Newly ticked channels: a marker, a result row for it, and one per pair with every other marker.
-    taken_slugs = {re.sub(r"_(pos|mean|pct)$", "", item["id"]) for item in [*measurements, *classifications]}
+    taken_slugs = {re.sub(r"_(pos|mean|pct|hand)$", "", item["id"]) for item in [*measurements, *classifications]}
     for channel, name in chosen:
         if int(channel) in existing:
             continue
@@ -335,7 +340,7 @@ def add_overlap_marker(
     measurements: list[dict] = data.setdefault("measurements", [])
     classifications: list[dict] = data.setdefault("classifications", [])
     reports: list[dict] = data.setdefault("reports", [])
-    taken = {re.sub(r"_(pos|mean|pct|overlap)$", "", item["id"]) for item in [*measurements, *classifications]}
+    taken = {re.sub(r"_(pos|mean|pct|overlap|hand)$", "", item["id"]) for item in [*measurements, *classifications]}
     slug = _unused_slug(f"{channel_name} objects", int(channel_index), taken)
     name, counter = f"{channel_name} objects", 2
     while name in {call["name"] for call in classifications}:
@@ -399,6 +404,96 @@ def remove_overlap_marker(recipe_data: dict, analysis_id: str) -> MarkerMerge:
     return result
 
 
+def hand_classes(recipe_data: dict) -> list[dict]:
+    """The classes set by hand in these settings, in order: each one's call (its id, name and calls)."""
+
+    by_id = {item["id"]: item for item in recipe_data.get("measurements", [])}
+    return [
+        call
+        for call in recipe_data.get("classifications", [])
+        if (by_id.get(call.get("measurement")) or {}).get("statistic") == RULE_HAND
+    ]
+
+
+def add_hand_class(recipe_data: dict, name: str) -> MarkerMerge:
+    """Add a class set by hand, named ``name``: a marker with no channel to read and no cutoff. Every
+    object starts outside it. It gets a result row (the percent of objects in the class), and one per pair
+    with every marker that has a cutoff. Raises ValueError when the name is empty or already a marker's.
+    """
+
+    name = " ".join(str(name).split())
+    data = copy.deepcopy(dict(recipe_data))
+    result = MarkerMerge(data=data)
+    measurements: list[dict] = data.setdefault("measurements", [])
+    classifications: list[dict] = data.setdefault("classifications", [])
+    reports: list[dict] = data.setdefault("reports", [])
+    if not name:
+        raise ValueError("Give the class a name.")
+    if name.casefold() in {str(call["name"]).casefold() for call in classifications}:
+        raise ValueError(f"There is already a marker or class named {name}.")
+    taken = {re.sub(r"_(pos|mean|pct|overlap|hand)$", "", item["id"]) for item in [*measurements, *classifications]}
+    slug = _unused_slug(name, len(classifications) + 1, taken)
+    if slug.startswith("channel_"):
+        slug = _unused_slug(f"class {len(classifications) + 1}", 0, taken)
+    channel = int((data.get("object_set") or {}).get("segmentation_channel", 0))
+    measurements.append(
+        {"id": f"{slug}_hand", "name": f"{name} (set by hand)", "channel": channel, "region": {"type": "object"}, "statistic": RULE_HAND}
+    )
+    call = {"id": f"{slug}_pos", "name": name, "measurement": f"{slug}_hand", "threshold": HAND_CUTOFF}
+    by_hand = {item["id"] for item in hand_classes(data)}
+    reports.append({"numerator": call["id"], "denominator": "all_objects"})
+    for other in classifications:
+        if other["id"] not in by_hand:
+            reports.append({"numerator": f"{other['id']} AND {call['id']}", "denominator": "all_objects"})
+    classifications.append(call)
+    result.added.append(name)
+    return result
+
+
+def remove_hand_class(recipe_data: dict, class_id: str) -> MarkerMerge:
+    """Take away a class set by hand: its call (with the objects put in it), its measurement, the result
+    rows that use it and the names of the mixes it is part of."""
+
+    data = copy.deepcopy(dict(recipe_data))
+    result = MarkerMerge(data=data)
+    call = next((item for item in hand_classes(data) if item["id"] == class_id), None)
+    if call is None:
+        return result
+    classifications: list[dict] = data["classifications"]
+    all_names = {item["id"]: item["name"] for item in classifications}
+    every_id = set(all_names)
+    data["classifications"] = [item for item in classifications if item["id"] != call["id"]]
+    data["measurements"] = [m for m in data.get("measurements", []) if m["id"] != call["measurement"]]
+    result.removed.append(call["name"])
+    calls = sum(len(per_image) for per_image in (call.get("cell_calls") or {}).values())
+    if calls:
+        result.calls_lost[call["name"]] = calls
+    kept = []
+    for report in data.get("reports", []):
+        if _uses_marker(f"{report.get('numerator', '')} {report.get('denominator', '')}", {call["id"], call["name"]}):
+            result.reports_dropped += 1
+            if not _is_quick_report(report, every_id):
+                result.reports_lost.append(
+                    f"{_words(report.get('numerator', ''), all_names)} among {_words(report.get('denominator', ''), all_names)}"
+                )
+        else:
+            kept.append(report)
+    data["reports"] = kept
+    names = {key: value for key, value in (data.get("mix_names") or {}).items() if call["id"] not in str(key).split("+")}
+    if names:
+        data["mix_names"] = names
+    else:
+        data.pop("mix_names", None)
+    return result
+
+
+def uses_hand(recipe, classification) -> bool:
+    """True when a classification is a class set by hand (no measurement to read, no cutoff)."""
+
+    measurement = next((item for item in recipe.measurements if item.id == classification.measurement), None)
+    return measurement is not None and measurement.statistic == RULE_HAND
+
+
 def uses_overlap(recipe, classification) -> bool:
     """True when a classification is called by overlap with another analysis's objects."""
 
@@ -427,6 +522,8 @@ def describe_rule(recipe, classification) -> str:
     if measurement is not None and measurement.statistic == RULE_OVERLAP:
         amount = "at least" if classification.comparison == "at_least" else "more than"
         return f"{amount} {classification.threshold:g}% of the object inside the other analysis's objects"
+    if measurement is not None and measurement.statistic == RULE_HAND:
+        return "set by hand"
     statistic = measurement.statistic if measurement is not None else classification.measurement
     return f"{statistic} {sign} {classification.threshold:g}"
 
