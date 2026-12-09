@@ -7471,6 +7471,11 @@ class ReviewPanel(QWidget):
         self.cutoff_label.setToolTip("Drag until the right objects are positive.")
         self.cutoff_label.setWordWrap(True)
         layout.addWidget(self.cutoff_label)
+        # A class set by hand has no cutoff: this line takes the place of the cutoff tools.
+        self.hand_note = QLabel("")
+        self.hand_note.setWordWrap(True)
+        self.hand_note.setVisible(False)
+        layout.addWidget(self.hand_note)
         self.histogram = CutoffHistogram()
         self.histogram.cutoff_dragged.connect(lambda value: self.threshold_slider.setValue(value))
         layout.addWidget(self.histogram)
@@ -7631,7 +7636,13 @@ class ReviewPanel(QWidget):
 
     def _examples_mode(self) -> bool:
         classification = self._current_classification()
-        return classification is not None and classification.cutoff_by == "examples"
+        return classification is not None and classification.cutoff_by == "examples" and not self._hand_shown()
+
+    def _hand_shown(self) -> bool:
+        """The one marker shown is a class set by hand: it has no cutoff to move."""
+
+        classification = self._current_classification()
+        return classification is not None and guide.uses_hand(self.shell.controller.recipe, classification)
 
     def _show_step_hint(self, examples: bool) -> None:
         pages = getattr(self.shell, "_step_pages", None)
@@ -7703,7 +7714,7 @@ class ReviewPanel(QWidget):
         """Mark (or unmark) the clicked object and move this image's cutoff between the examples."""
 
         controller, classification, image_id = self.shell.controller, self._current_classification(), self._shown_image_id()
-        if classification is None or image_id is None:
+        if classification is None or image_id is None or self._hand_shown():
             return
         if self.shell.is_busy():
             self.shell.message("Wait for the current analysis to finish, then click the object again.")
@@ -8186,11 +8197,18 @@ class ReviewPanel(QWidget):
             self.combined.show_result(result, self.shell.controller)
         classification_id = self.classification_id()
         examples = self._examples_mode()
-        for widget in (self.cutoff_label, self.histogram, self.strip, self.scope_row):
-            widget.setVisible(bool(classification_id))
+        hand = self._hand_shown()
+        cutoff = bool(classification_id) and not hand
+        self.strip.setVisible(bool(classification_id))
+        for widget in (self.cutoff_label, self.histogram, self.scope_row):
+            widget.setVisible(cutoff)
         for widget in (self.threshold_slider, self.cutoff_tools):
-            widget.setVisible(bool(classification_id) and not examples)
-        self.examples_box.setVisible(bool(classification_id) and examples)
+            widget.setVisible(cutoff and not examples)
+        self.examples_box.setVisible(cutoff and examples)
+        self.hand_note.setVisible(hand)
+        if hand:
+            name = self.display.currentText()
+            self.hand_note.setText(f"{name} is set by hand: it has no cutoff. Use Override calls… to put objects in it.")
         self.histogram.set_draggable(not examples)
         self.histogram.set_examples([], [])
         self._show_step_hint(examples)
@@ -8206,12 +8224,13 @@ class ReviewPanel(QWidget):
             return
         image_id = result.provenance["image_id"]
         cutoff = classification.threshold_for(image_id)
-        values = result.objects[classification.measurement].to_numpy(dtype=float)
-        percent_rule = self._current_percent_measurement() is not None or other is not None
-        self._set_slider(values, cutoff, percent_rule, other)
-        slider = self.threshold_slider
-        self.histogram.set_data(values, slider.minimum(), slider.maximum(), cutoff, classification.comparison)
-        self._show_cutoff_tools(classification, image_id, percent_rule)
+        if not hand:  # a class set by hand has no slider or cutoff tools to fill
+            values = result.objects[classification.measurement].to_numpy(dtype=float)
+            percent_rule = self._current_percent_measurement() is not None or other is not None
+            self._set_slider(values, cutoff, percent_rule, other)
+            slider = self.threshold_slider
+            self.histogram.set_data(values, slider.minimum(), slider.maximum(), cutoff, classification.comparison)
+            self._show_cutoff_tools(classification, image_id, percent_rule)
         if examples:
             self._show_examples(classification, image_id, result)
         else:
@@ -8324,7 +8343,7 @@ class ReviewPanel(QWidget):
         or (Applies to: All images) for every image, from every measured image."""
 
         controller, classification, image_id = self.shell.controller, self._current_classification(), self._shown_image_id()
-        if classification is None or image_id is None:
+        if classification is None or image_id is None or self._hand_shown():
             return
         method, percent = str(self.auto_method.currentData()), round(self.auto_percent.value(), 1)
         self.auto_percent.setVisible(method == "top_percent")
@@ -8429,6 +8448,8 @@ class ReviewPanel(QWidget):
         if classification is None or image_id is None:
             self.shell.message("Choose a marker under Display objects by first.")
             return False
+        if self._hand_shown():
+            return False  # no cutoff to apply
         value = classification.threshold_for(image_id)
         approved = [
             record.image_id
@@ -8468,7 +8489,7 @@ class ReviewPanel(QWidget):
         again from every measured included image for every image."""
 
         controller, classification, image_id = self.shell.controller, self._current_classification(), self._shown_image_id()
-        if classification is None or image_id is None:
+        if classification is None or image_id is None or self._hand_shown():
             return
         this_image = self._this_image_only()
         if this_image and controller.experiment.image(image_id).processing_status == "approved":
@@ -8552,8 +8573,8 @@ class ReviewPanel(QWidget):
 
     def _threshold_moved(self, value: float, moving: bool = False) -> None:
         classification_id = self.classification_id()
-        if not classification_id or self._current_classification() is None:
-            return  # the marker shown was removed in step 4
+        if not classification_id or self._current_classification() is None or self._hand_shown():
+            return  # the marker shown was removed in step 4, or is set by hand (no cutoff)
         self.set_cutoffs({classification_id: value}, moving=moving)
 
     def set_cutoffs(self, cutoffs: dict[str, float], moving: bool = False) -> None:
@@ -8562,7 +8583,8 @@ class ReviewPanel(QWidget):
         controller = self.shell.controller
         if controller is None or not self.shell._nav_ids:
             return
-        known = {item.id for item in controller.recipe.classifications}
+        hand = set(controller.recipe.hand_class_ids())  # no cutoff to set
+        known = {item.id for item in controller.recipe.classifications if item.id not in hand}
         cutoffs = {key: value for key, value in cutoffs.items() if key in known}
         if not cutoffs:
             return
@@ -8588,7 +8610,11 @@ class ReviewPanel(QWidget):
         controller, image_id = self.shell.controller, self._shown_image_id()
         if controller is None or image_id is None:
             return
-        classifications = list(controller.recipe.classifications)
+        hand = set(controller.recipe.hand_class_ids())  # no cutoff to apply
+        classifications = [item for item in controller.recipe.classifications if item.id not in hand]
+        if not classifications:
+            self.shell.message("No marker here has a cutoff.")
+            return
         approved = [
             record.image_id
             for record in controller.experiment.images

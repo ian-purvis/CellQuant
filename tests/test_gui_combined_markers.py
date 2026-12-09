@@ -53,7 +53,7 @@ def test_all_markers(tmp_path: Path, monkeypatch):
         assert panel.combined_box.isVisibleTo(panel) and not panel.cutoff_tools.isVisibleTo(panel)
         assert panel.classification_id() == ""
         assert set(view._rows) == set(ids)
-        counts = {view.table.item(row, 2).text(): int(view.table.item(row, 3).text()) for row in range(view.table.rowCount())}
+        counts = {view.table.item(row, 2).text(): int(view.table.item(row, 4).text()) for row in range(view.table.rowCount())}
         names = [item.name for item in controller.recipe.classifications]
         assert counts[f"{names[0]} + {names[1]}"] == answer.both
         assert counts[f"{names[0]} only"] == answer.marker_a - answer.both
@@ -88,7 +88,7 @@ def test_all_markers(tmp_path: Path, monkeypatch):
         first.slider.setValue(high)
         _settle()
         assert controller.own_cutoff(image_id, ids[0]) == pytest.approx(high, rel=0.01)
-        counts = {view.table.item(r, 2).text(): int(view.table.item(r, 3).text()) for r in range(view.table.rowCount())}
+        counts = {view.table.item(r, 2).text(): int(view.table.item(r, 4).text()) for r in range(view.table.rowCount())}
         assert counts[f"{names[0]} + {names[1]}"] == 0
         assert not np.any(np.asarray(layer.data) == both_value)
 
