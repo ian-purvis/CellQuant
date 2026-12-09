@@ -1838,6 +1838,8 @@ There are two ways to average images, and they give different numbers. The **mea
 
 **Good to know:** A marker's columns are named after its channel when you click **Set up markers** (`af594_mean`, `af594_pos`). If you rename that channel afterwards (rename its layer in the viewer's layer list), the export writes those columns, and the names in `phenotype`, under the new name (`otx2_mean`, `otx2_pos`, `OTX2+`), and `recipe.yaml` in the same folder uses the same names. The results folder keeps the names the markers were made with, so nothing is measured again and no approval is lost.
 
+When you named mixes of markers in step 5 (the **Name** column of **Mixes of markers**), the export has a `class_name` column after `phenotype`: the name of the object's mix, blank for a mix without a name and for an object a marker could not be measured in. A class set by hand (step 4, **Classes set by hand**) is a marker with nothing measured: it has its call (`<class>_pos`) and `<class>_pos_by_hand`, True for the objects you put in it, and no brightness column.
+
 **Related:** `measurements/<image>.csv`
 
 ### `image_summary.csv`
@@ -1847,6 +1849,8 @@ There are two ways to average images, and they give different numbers. The **mea
 **What it means:** The image summaries of every included image, joined. This is the file most people start from. Its columns are described under the summary file. Your group columns (such as `group` or `Folder 1`) are in it, which is what the grouped files are made from.
 
 **Good to know:** In an export each report's columns are named for what was counted, not numbered. A saved run's `report_1_count`, `report_1_percent` and `report_1_denominator` become, for a marker called OTX2, `OTX2_pos_count`, `OTX2_pos_percent` and `OTX2_pos_denominator`. Two markers together are joined with `_and_` (`OTX2_pos_and_PAX6_pos_percent`), a marker that must be negative ends in `_neg`, and a report among other objects than all of them adds `_of_` (`OTX2_pos_of_mCherry_pos_percent`). A marker has its channel's name: the one stored in the file, or the one you gave the channel by renaming its layer in the viewer's layer list (a marker you named yourself under **Advanced** keeps your name). The name keeps its capitals; a space or any other character that is not a letter, a digit or `_` becomes `_`, so the columns load unchanged in R, Python and spreadsheets. The grouped and unit files use the same names.
+
+Each mix of markers you named in step 5 adds one more report, named with your name (`GREEN_count`, `GREEN_percent`, `GREEN_denominator`; a space or other character becomes `_`): the objects that are in exactly that mix, positive for its markers and negative for every other marker, among all counted objects. `GREEN_numerator` spells the mix out. A class set by hand also has the usual marker report (`<class>_pos_count`, `<class>_pos_percent`): every object in the class, whatever else it is positive for. Names are labels: adding or changing one changes no count and no approval, and the saved runs in the results folder do not have these columns.
 
 **Related:** `summaries/<image>.csv`
 

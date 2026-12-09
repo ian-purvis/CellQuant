@@ -8860,10 +8860,13 @@ class ResultsPanel(QWidget):
         controller.set_recipe(data)
 
     def show_result(self, result) -> None:
-        frame = self.shell.controller.named_phenotype_counts(result)[0]  # markers under their names now
+        frame = self.shell.controller.named_class_counts(result)  # markers, and named mixes of them, under their names now
         self.phenotypes.setRowCount(len(frame))
         for row_index, row in enumerate(frame.itertuples(index=False)):
-            self.phenotypes.setItem(row_index, 0, QTableWidgetItem(str(row.phenotype)))
+            kind = QTableWidgetItem(str(row.phenotype))
+            if row.wording and row.wording != row.phenotype:
+                kind.setToolTip(row.wording)  # a named mix: which markers it is positive and negative for
+            self.phenotypes.setItem(row_index, 0, kind)
             self.phenotypes.setItem(row_index, 1, QTableWidgetItem(str(row.count)))
             self.phenotypes.setItem(row_index, 2, QTableWidgetItem(f"{row.percent_of_objects:.1f}"))
 

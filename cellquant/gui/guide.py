@@ -1231,9 +1231,10 @@ class HandClassSetup(QGroupBox):
             window.message(f"{len(cleared)} image{'s' if len(cleared) != 1 else ''} lost approval because their counts changed.")
 
 
-def _overlap_lines(result, recipe=None, names=None, table=None) -> list[str]:
+def _overlap_lines(result, recipe=None, names=None, table=None, apart=None) -> list[str]:
     """Objects positive for two or more markers (each set of markers, whatever the others are),
-    except sets a report above already counts among all objects."""
+    except sets a report above already counts among all objects. ``apart``: names of classes set by
+    hand that exclude each other; an empty set of two or more of them is not listed."""
 
     if table is None:
         table = getattr(result, "combination_counts", None)
@@ -1252,6 +1253,8 @@ def _overlap_lines(result, recipe=None, names=None, table=None) -> list[str]:
     for row in table.to_dict(orient="records"):
         markers = [part.removesuffix("+") for part in str(row["phenotype"]).split("|")]
         if len(markers) < 2 or frozenset(markers) in reported:
+            continue
+        if apart and not row["count"] and len(apart.intersection(markers)) >= 2:
             continue
         percent = row.get("percent_of_objects", float("nan"))
         percent_text = "—" if percent != percent else f"{percent:.1f}%"
@@ -1369,7 +1372,15 @@ class ResultsSummary(QScrollArea):
                 f"<b>{row['count']}</b> of {row['denominator_count']} ({percent_text})"
             )
         overlaps = controller.named_phenotype_counts(result)[1] if controller is not None else None
-        lines.extend(_overlap_lines(result, recipe, names, overlaps))
+        apart = set() if recipe.hand_classes_overlap else {names.get(item, item) for item in recipe.hand_class_ids()}
+        lines.extend(_overlap_lines(result, recipe, names, overlaps, apart))
+        if recipe.mix_names:  # the kinds of object the user named in step 5
+            from cellquant.quantify import named_mix_reports
+
+            for row in named_mix_reports(result.objects, list(recipe.classifications), recipe.mix_names):
+                percent = row["percent"]
+                percent_text = "—" if percent != percent else f"{percent:.1f}%"
+                lines.append(f"{html.escape(row['name'])}: <b>{row['count']}</b> of {row['denominator_count']} ({percent_text})")
         unmeasured = int(result.summary.iloc[0].get("n_unmeasured", 0)) if not result.summary.empty and "n_unmeasured" in result.summary.columns else 0
         if unmeasured:
             lines.append(f"<span style='background-color:rgba(217,164,0,0.2)'>{unmeasured} unmeasured, left out.</span>")

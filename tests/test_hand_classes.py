@@ -268,3 +268,22 @@ def test_exports_have_named_classes_and_no_empty_measurement(tmp_path: Path):
     out = controller.export(tmp_path / "plain")
     assert "class_name" not in pd.read_csv(out / "objects.csv").columns
     assert "WHITE_count" not in pd.read_csv(out / "image_summary.csv").columns
+
+
+def test_step_6_lists_named_mixes_under_their_names(tmp_path: Path):
+    controller, ids = _with_classes(tmp_path, "FAR RED", "WHITE")
+    first = ids[0]
+    plain = controller.named_class_counts(controller.classified_now(first))
+    assert len(plain) == 16 and plain["phenotype"].tolist() == plain["wording"].tolist()  # no name: as before
+    controller.set_cell_class(first, "white_pos", [2])
+    controller.set_mix_name(["white_pos"], "WHITE")
+    controller.set_mix_name([], "RED")
+    table = controller.named_class_counts(controller.classified_now(first))
+    rows = {row.phenotype: (row.count, row.wording) for row in table.itertuples()}
+    assert rows["WHITE"] == (1, "A-|B-|FAR RED-|WHITE+") and rows["RED"][0] == 0
+    assert rows["A+|B+|FAR RED-|WHITE-"] == (1, "A+|B+|FAR RED-|WHITE-")  # a mix without a name keeps its wording
+    assert table.iloc[-1]["phenotype"] == "All counted objects" and table.iloc[-1]["count"] == 2
+    # Two classes that exclude each other have no objects in common: those empty rows are left out.
+    assert not any("FAR RED+|WHITE+" in wording for wording in table["wording"]) and len(table) == 12 + 1
+    controller.set_hand_classes_overlap(True)
+    assert len(controller.named_class_counts(controller.classified_now(first))) == 16 + 1

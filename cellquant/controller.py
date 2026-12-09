@@ -1009,6 +1009,32 @@ class AnalysisController:
             rename_object_columns(overlaps, {}, names) if overlaps is not None else None,
         )
 
+    def named_class_counts(self, result) -> pd.DataFrame:
+        """The result's counts by kind of object, as step 6 lists them: a mix of markers the user named
+        is under its name (``wording`` keeps the +/- wording). With names, a last row has all counted
+        objects, and a mix of two classes set by hand that exclude each other is left out when empty."""
+
+        import itertools
+
+        frame = self.named_phenotype_counts(result)[0].copy()
+        frame["wording"] = frame["phenotype"].astype(str) if len(frame) else []
+        names = self.recipe.mix_names
+        ids = [item.id for item in self.recipe.classifications]
+        saved = [str(entry.get("id")) for entry in result.provenance.get("classification_definitions") or [] if isinstance(entry, dict)]
+        if not names or saved != ids or len(frame) != 2 ** len(ids):
+            return frame
+        exclusive = set() if self.recipe.hand_classes_overlap else set(self.recipe.hand_class_ids())
+        keep, labels = [], []
+        for signs, wording, count in zip(itertools.product((1, -1), repeat=len(ids)), frame["wording"], frame["count"], strict=True):
+            positive = [marker for marker, sign in zip(ids, signs, strict=True) if sign == 1]
+            keep.append(int(count) > 0 or len(exclusive.intersection(positive)) < 2)
+            labels.append(names.get(mix_key(positive, ids)) or wording)
+        frame["phenotype"] = labels
+        frame = frame.loc[keep].reset_index(drop=True)
+        total = int(frame["count"].sum())
+        every = {"phenotype": "All counted objects", "count": total, "percent_of_objects": 100.0 if total else float("nan"), "wording": ""}
+        return pd.concat([frame, pd.DataFrame([every])], ignore_index=True)
+
     def marker_names(self, recipe: Recipe | None = None) -> dict[str, str]:
         """Each marker's name by its id, as shown and exported.
 

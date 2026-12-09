@@ -317,3 +317,33 @@ def test_many_markers_fit_in_the_window(tmp_path: Path, open_window):  # noqa: F
     assert shell.controller.cell_calls(shell._nav_ids[shell._nav_index], "class_f") == {1: False}
     window.close()
     _events(0.1)
+
+
+def test_step_6_lists_named_mixes(tmp_path: Path, open_window):  # noqa: F811
+    from cellquant.gui.combined_markers import ALL_MARKERS
+
+    controller = _experiment(tmp_path, _recipe())
+    shell = open_window(controller.directory)
+    panel = _open_step5(shell, ALL_MARKERS)
+    controller = shell.controller
+    image_id = controller.current_image_id
+    far_red, white = controller.recipe.hand_class_ids()
+    objects = controller.last_results[image_id].objects
+    cutoff_markers = [item.id for item in controller.recipe.classifications if item.id not in (far_red, white)]
+    negative = ~objects[cutoff_markers].astype(bool).any(axis=1)
+    object_id = int(objects.loc[negative, "object_id"].iloc[0])  # negative for every marker with a cutoff
+    controller.set_cell_class(image_id, white, [object_id])
+    shell.show_result(controller.last_results[image_id])
+    _events(0.2)
+    summary = shell._results_summary.summary
+    assert "Positive for FAR RED and WHITE" not in summary.text()  # classes that exclude each other: nothing to list
+    view = panel.combined
+    item = view.table.item(_row(view, "WHITE only"), view.NAME_COLUMN)
+    item.setText("Layer W")  # as typing a name does
+    _events(0.2)
+    assert controller.mix_name([white]) == "Layer W"
+    assert "Layer W: <b>1</b> of" in summary.text()
+    table = shell._results_panel.phenotypes
+    kinds = [table.item(row, 0).text() for row in range(table.rowCount())]
+    assert "Layer W" in kinds and kinds[-1] == "All counted objects"
+    assert table.item(kinds.index("Layer W"), 0).toolTip().endswith("WHITE+")

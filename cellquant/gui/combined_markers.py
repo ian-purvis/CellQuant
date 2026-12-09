@@ -279,6 +279,7 @@ class CombinedMarkersView(QWidget):
         super().__init__()
         self.panel = panel  # step 5's ReviewPanel: it sets the cutoffs and redraws
         self._ids: list[str] = []
+        self._image_id: str | None = None  # the image whose result is shown
         self._names: list[str] = []
         self._hand: list[str] = []  # classes set by hand, in order: no cutoff, so no row of their own
         self._rows: dict[str, _MarkerRow] = {}
@@ -392,7 +393,7 @@ class CombinedMarkersView(QWidget):
         hand = recipe.hand_class_ids()
         if ids != self._ids or names != self._names or hand != self._hand:
             self._build_rows(classifications, names, hand)
-        image_id = result.provenance["image_id"]
+        image_id = self._image_id = result.provenance["image_id"]
         percent_ids = {m.id for m in recipe.measurements if m.statistic == "percent_above"}
         in_class = {row["id"]: row["counts"].get(image_id, 0) for row in controller.hand_classes()}
         for identifier, (_chip, count) in self._hand_lines.items():
@@ -581,6 +582,11 @@ class CombinedMarkersView(QWidget):
             return
         controller.save()
         self._set_name_text(item, controller.mix_name(positive))
+        result = controller.last_results.get(self._image_id)
+        if result is not None:
+            shell = self.panel.shell  # step 6 lists the kinds of object under their names
+            shell._results_panel.show_result(result)
+            shell._results_summary.show_result(result, controller.recipe)
 
     def _set_name_text(self, item: QTableWidgetItem, text: str) -> None:
         self.table.blockSignals(True)
