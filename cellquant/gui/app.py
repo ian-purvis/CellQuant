@@ -364,7 +364,7 @@ STATISTIC_OPTIONS = (
     ("percent_above", "Percent of pixels above a level"),
 )
 # How a saved statistic reads in lists: the choices above, and the one step 4's "By overlap" makes (not a choice to add by hand).
-STATISTIC_NAMES = (*STATISTIC_OPTIONS, ("object_overlap", "Percent of the object inside another analysis's objects"))
+STATISTIC_NAMES = (*STATISTIC_OPTIONS, ("object_overlap", "Percent of the object inside another analysis's objects"), ("by_hand", "set by hand"))
 BACKGROUND_OPTIONS = (
     ("none", "None"),
     ("global", "Subtract image background"),
@@ -1175,12 +1175,18 @@ class CellQuantWindow:
         # Guidance for first-time users: a Start tab, then one numbered page per step.
         self._start_page = guide.StartPage(self)
         self._marker_setup = guide.MarkerSetup(self)
+        self._hand_class_setup = guide.HandClassSetup(self)
+        step4_extra = QWidget()  # Quick setup, then the classes set by hand
+        step4_layout = QVBoxLayout(step4_extra)
+        step4_layout.setContentsMargins(0, 0, 0, 0)
+        step4_layout.addWidget(self._marker_setup)
+        step4_layout.addWidget(self._hand_class_setup)
         self._results_summary = guide.ResultsSummary(self)
         self._step_pages = [
             guide.StepPage(self, 0, self._experiment_panel),
             guide.StepPage(self, 1, self._objects_panel),
             guide.StepPage(self, 2, self._edit_panel),
-            guide.StepPage(self, 3, self._measurements_panel, extra=self._marker_setup, advanced=True),
+            guide.StepPage(self, 3, self._measurements_panel, extra=step4_extra, advanced=True),
             guide.StepPage(self, 4, self._review_panel),
             guide.StepPage(self, 5, self._results_panel, extra=self._results_summary, advanced=True),
         ]
@@ -1566,8 +1572,8 @@ class CellQuantWindow:
         self._record_drawing_first()
         self._panels_to_recipe()
         data = controller.recipe.model_dump(mode="json")
-        if guide.overlap_markers(data):
-            # Markers called by overlap with another analysis's objects stay: the channels' markers are merged in beside them
+        if guide.overlap_markers(data) or guide.hand_classes(data):
+            # Markers called by overlap with another analysis's objects, and classes set by hand, stay: the channels' markers are merged in beside them
             # (the first setup starts every marker again).
             segmentation = controller.recipe.object_set.segmentation_channel
             shown = {channel.channel_index for channel in controller.experiment.channels if channel.channel_index != segmentation}
@@ -5924,7 +5930,8 @@ class MeasurementsPanel(QWidget):
                 if measurement.pixel_level_high is not None:
                     level += f" and ≤ {measurement.pixel_level_high:g}"
             self.table.setItem(row, 5, QTableWidgetItem(level))
-            self.class_measurement.addItem(_measurement_text(controller, measurement), measurement.id)
+            if measurement.statistic != "by_hand":  # a class set by hand is made in the box under Quick setup, not from here
+                self.class_measurement.addItem(_measurement_text(controller, measurement), measurement.id)
         self.class_measurement.blockSignals(False)
         self.classes.setRowCount(len(controller.recipe.classifications))
         shown = controller.marker_names()  # a marker follows its channel when the user renames it; the settings keep the name it was made with
@@ -5938,6 +5945,17 @@ class MeasurementsPanel(QWidget):
             measured.setData(Qt.UserRole, classification.measurement)
             measured.setFlags(measured.flags() & ~Qt.ItemIsEditable)
             self.classes.setItem(row, 1, measured)
+            if guide.uses_hand(controller.recipe, classification):
+                # A class set by hand has no cutoff: shown, never edited, and written back as it is.
+                name_item.setFlags(name_item.flags() & ~Qt.ItemIsEditable)
+                name_item.setData(Qt.UserRole + 2, classification.id)
+                cutoff = QTableWidgetItem("set by hand")
+                cutoff.setFlags(cutoff.flags() & ~Qt.ItemIsEditable)
+                self.classes.setItem(row, 2, cutoff)
+                self.classes.removeCellWidget(row, 3)
+                self.classes.setItem(row, 3, QTableWidgetItem(""))
+                self.classes.item(row, 3).setFlags(Qt.NoItemFlags)
+                continue
             self.classes.setItem(row, 2, QTableWidgetItem(str(classification.threshold)))
             self.classes.setCellWidget(row, 3, self._comparison_box(classification.comparison))
 
@@ -5968,6 +5986,12 @@ class MeasurementsPanel(QWidget):
         for row in range(self.classes.rowCount()):
             name_item = self.classes.item(row, 0)
             name = name_item.text()
+            hand_id = name_item.data(Qt.UserRole + 2)
+            if hand_id is not None:
+                kept = next((item for item in data["classifications"] if item["id"] == hand_id), None)
+                if kept is not None:
+                    classifications.append(kept)  # a class set by hand has no cutoff to read back
+                    continue
             if name_item.data(Qt.UserRole) is not None and name == name_item.data(Qt.UserRole + 1):
                 name = str(name_item.data(Qt.UserRole))  # shown under its channel's new name and not edited: the settings keep their name
             measurement_item = self.classes.item(row, 1)

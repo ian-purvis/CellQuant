@@ -28,10 +28,12 @@ from qtpy.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QTextBrowser,
     QVBoxLayout,
@@ -48,6 +50,7 @@ from cellquant.quicksetup import (  # noqa: F401 - used by app.py
     RULE_PERCENT,
     MarkerMerge,
     describe_rule,
+    hand_classes,
     join_merges,
     marker_recipe,
     merge_marker_recipe,
@@ -730,6 +733,9 @@ class MarkerSetup(QGroupBox):
         self.layout_.addWidget(self.modes)
 
     def refresh(self) -> None:
+        hand = getattr(self.window, "_hand_class_setup", None)
+        if hand is not None:
+            hand.refresh()  # the box under this one lists the classes set by hand
         self._auto_timer.stop()
         self._rule_dirty = self._min_dirty = self._overlap_dirty = self._min_overlap_dirty = False
         for box in self.boxes:
@@ -782,10 +788,12 @@ class MarkerSetup(QGroupBox):
         self._restore_channel_change()
 
     def _has_channel_markers(self) -> bool:
-        """True when some marker is called by a channel's brightness (not only by overlap with another analysis)."""
+        """True when some marker is called by a channel's brightness (not only by overlap with another analysis, or set by hand)."""
 
         controller = self.window.controller
-        return controller is not None and any(not uses_overlap(controller.recipe, item) for item in controller.recipe.classifications)
+        return controller is not None and any(
+            not uses_overlap(controller.recipe, item) and not uses_hand(controller.recipe, item) for item in controller.recipe.classifications
+        )
 
     def refresh_overlap(self) -> None:
         """The analyses changed (added, renamed, removed): the overlap section lists them as they are now."""
@@ -830,7 +838,8 @@ class MarkerSetup(QGroupBox):
             self.modes_form.removeRow(1)
         self.mode_boxes = []
         controller = self.window.controller
-        markers = controller.recipe.classifications if controller is not None else []
+        # A class set by hand has no cutoff, so no way to set one.
+        markers = [item for item in controller.recipe.classifications if not uses_hand(controller.recipe, item)] if controller is not None else []
         for item in markers:
             box = QComboBox()
             box.addItem("Slider", "slider")
@@ -1077,6 +1086,149 @@ class MarkerSetup(QGroupBox):
         elif approved and plan.removed:
             lines.append(f"Removing {', '.join(plan.removed)}: {approved} approved image{'s' if approved != 1 else ''} will need approving again.")
         return lines
+
+
+class HandClassSetup(QGroupBox):
+    """Step 4: classes set by hand (no channel, no cutoff): add one, take one away, and whether objects may be in several."""
+
+    def __init__(self, window):
+        super().__init__("Classes set by hand (optional)")
+        self.window = window
+        layout = QVBoxLayout(self)
+        self.note = QLabel("For groups you pick by eye, such as a tissue layer. No channel and no cutoff: every object starts outside the class.")
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        self.rows_holder = QVBoxLayout()
+        layout.addLayout(self.rows_holder)
+        self.rows: list[QWidget] = []
+        self.remove_buttons: list[QPushButton] = []
+        self.add_button = QPushButton("Add class…")
+        self.add_button.setToolTip("Name a class to fill by hand in step 5, for example a layer of the tissue.")
+        self.add_button.clicked.connect(self._add)
+        layout.addWidget(self.add_button)
+        self.radios = QWidget()
+        radio_layout = QVBoxLayout(self.radios)
+        radio_layout.setContentsMargins(0, 0, 0, 0)
+        self.one_class = QRadioButton("One class per object (a new call replaces the old one)")
+        self.one_class.setToolTip("Putting an object in a class takes it out of the other classes set by hand.")
+        self.overlapping = QRadioButton("Classes can overlap")
+        self.overlapping.setToolTip("An object can be in several classes set by hand at once.")
+        self.one_class.setChecked(True)
+        radio_layout.addWidget(self.one_class)
+        radio_layout.addWidget(self.overlapping)
+        self.one_class.clicked.connect(lambda _checked: self._overlap_chosen(False))
+        self.overlapping.clicked.connect(lambda _checked: self._overlap_chosen(True))
+        self.radios.setVisible(False)
+        layout.addWidget(self.radios)
+        self.refresh()
+
+    def refresh(self) -> None:
+        for row in self.rows:
+            self.rows_holder.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
+        self.rows = []
+        self.remove_buttons = []
+        controller = getattr(self.window, "controller", None)  # None until an experiment is open (and while the window is built)
+        self.setEnabled(controller is not None)
+        classes = controller.hand_classes() if controller is not None else []
+        if controller is not None:
+            from cellquant.gui.combined_markers import mix_color
+
+            ids = [item.id for item in controller.recipe.classifications]  # the colors step 5's All markers view uses
+            for entry in classes:
+                row = QWidget()
+                row_layout = QHBoxLayout(row)
+                row_layout.setContentsMargins(0, 0, 0, 0)
+                chip = QLabel()
+                chip.setFixedSize(14, 14)
+                chip.setStyleSheet(f"background-color: {mix_color(1 << ids.index(entry['id']), ids)}; border: 1px solid #666;")
+                row_layout.addWidget(chip)
+                row_layout.addWidget(QLabel(entry["name"]), 1)
+                remove = QPushButton("Remove")
+                remove.setToolTip("Take this class away, with the objects put in it.")
+                remove.setProperty("class_id", entry["id"])
+                remove.clicked.connect(lambda _checked=False, class_id=entry["id"]: self._remove(class_id))
+                row_layout.addWidget(remove)
+                self.rows_holder.addWidget(row)
+                self.rows.append(row)
+                self.remove_buttons.append(remove)
+        self.radios.setVisible(len(classes) >= 2)
+        overlap = controller is not None and controller.recipe.hand_classes_overlap
+        self.one_class.setChecked(not overlap)
+        self.overlapping.setChecked(bool(overlap))
+
+    def _after_change(self) -> None:
+        window = self.window
+        window._measurements_panel.refresh()
+        window._results_panel.refresh()
+        window._marker_setup.refresh()
+        window._experiment_panel.refresh_status()
+        window.markers_changed()
+        self.refresh()
+
+    def _add(self) -> None:
+        window = self.window
+        controller = window.require_controller()
+        if controller is None:
+            return
+        name, accepted = QInputDialog.getText(self, "Add class", "Class name")
+        if not accepted:
+            return
+        window._panels_to_recipe()
+        try:
+            plan = controller.hand_class_plan(add=name)
+        except CellQuantError as exc:
+            window.show_error(str(exc))
+            return
+        window.apply_marker_merge(plan)
+
+    def _remove(self, class_id: str) -> None:
+        window = self.window
+        controller = window.controller
+        if controller is None:
+            return
+        window._panels_to_recipe()
+        plan = controller.hand_class_plan(remove=class_id)
+        if not plan.removed:
+            self.refresh()
+            return
+        name = plan.removed[0]
+        if plan.calls_lost or plan.reports_lost:
+            count = sum(plan.calls_lost.values())
+            lines = [f"Remove the class {name}? {count} object{'s' if count != 1 else ''} put in it by hand go back to no class."]
+            if plan.reports_lost:
+                lines.append("These result rows you added use it, and will be removed too: " + "; ".join(plan.reports_lost) + ".")
+            answer = QMessageBox.question(self, "Remove the class?", "\n".join(lines), QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+        approved = [record.image_id for record in controller.experiment.images if record.processing_status in ("approved", "reviewed")]
+        window.apply_marker_merge(plan, clear_approvals=bool(approved))
+
+    def _overlap_chosen(self, overlap: bool) -> None:
+        window = self.window
+        controller = window.controller
+        if controller is None or overlap == controller.recipe.hand_classes_overlap:
+            return
+        if not overlap:
+            together = controller.hand_class_overlaps()
+            if together:
+                answer = QMessageBox.question(
+                    self,
+                    "One class per object?",
+                    f"{together} object{'s are' if together != 1 else ' is'} in more than one class. Each stays in the first class listed and leaves the others. "
+                    "Approved images whose counts change lose their approval.\n\nContinue?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    self.refresh()  # the radio goes back
+                    return
+        cleared = controller.set_hand_classes_overlap(overlap)
+        controller.save()
+        self._after_change()
+        if cleared:
+            window.message(f"{len(cleared)} image{'s' if len(cleared) != 1 else ''} lost approval because their counts changed.")
 
 
 def _overlap_lines(result, recipe=None, names=None, table=None) -> list[str]:
