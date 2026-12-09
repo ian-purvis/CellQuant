@@ -15,11 +15,13 @@ from skimage.measure import regionprops
 
 from cellquant.count_area import outside
 from cellquant.errors import RecipeValidationError
-from cellquant.recipe import ClassificationSpec, MeasurementSpec, ReportSpec
+from cellquant.recipe import NO_MARKERS, ClassificationSpec, MeasurementSpec, ReportSpec, mix_key
 from cellquant.regions import create_measurement_region, ring_from_background
 
 _INTENSITY_STATS = {"mean", "median", "min", "max", "integrated"}
 OBJECT_OVERLAP = "object_overlap"
+# The measurement behind a class set by hand: nothing is read, the value is 0 for every object.
+BY_HAND = "by_hand"
 OVERLAP_NOT_MEASURED = (
     "A marker compares these objects with the objects of another analysis, which has no objects for "
     "this image with the same Z handling: that marker is not measured here. Run that analysis on this image first."
@@ -80,6 +82,9 @@ def measure_objects(
 
     unknown_sources: list[str] = []
     for spec in measurements:
+        if spec.statistic == BY_HAND:
+            frame[spec.id] = 0.0  # a class set by hand: no pixel is read (see classify_objects for its calls)
+            continue
         if spec.statistic != OBJECT_OVERLAP:
             _require_channel(image, spec.channel, f"Measurement '{spec.id}'")
         region_labels = _cached_region(
@@ -281,6 +286,69 @@ def count_by_hand(table: pd.DataFrame) -> int:
         flagged = flagged & ~table["excluded"].fillna(False).astype(bool).to_numpy()
     flagged = flagged & ~outside(table)
     return int(flagged.sum())
+
+
+def mix_keys(table: pd.DataFrame, classification_ids: list[str]) -> pd.Series:
+    """Each object's mix of markers as ``recipe.mix_key`` writes it (the markers it is positive for);
+    blank for an object with a marker that could not be measured, or when the table lacks a marker."""
+
+    ids = [str(item) for item in classification_ids]
+    if table.empty or not ids or any(item not in table.columns for item in ids):
+        return pd.Series("", index=table.index, dtype="string")
+    states = np.column_stack([_states(table[item]) for item in ids])
+    keys = [
+        "" if (row == 0).any() else mix_key([item for item, state in zip(ids, row, strict=True) if state == 1])
+        for row in states
+    ]
+    return pd.Series(keys, index=table.index, dtype="string")
+
+
+def class_names(table: pd.DataFrame, classification_ids: list[str], names: dict[str, str]) -> pd.Series:
+    """Each object's class: the name the user gave its mix of markers (``names``: mix key -> name), blank
+    for a mix without a name."""
+
+    keys = mix_keys(table, classification_ids)
+    known = {str(key): str(value) for key, value in (names or {}).items() if str(value).strip()}
+    return keys.map(lambda key: known.get(key, "")).astype("string")
+
+
+def named_mix_reports(
+    table: pd.DataFrame, classifications: list[ClassificationSpec], names: dict[str, str]
+) -> list[dict]:
+    """One result row per named mix of markers: how many counted objects are in exactly that mix, among
+    all counted objects. Each row has the fields of ``summarize_image``'s reports, plus ``name``; the
+    numerator spells the mix out (``a_pos AND NOT b_pos``). A name whose markers these settings lack is
+    left out."""
+
+    ids = [spec.id for spec in classifications]
+    if not names or not ids or any(item not in table.columns for item in ids):
+        return []
+    counted, n_unmeasured = _counted_objects(table, classifications)
+    keys = mix_keys(counted, ids)
+    rows = []
+    for key, name in names.items():
+        positive = [] if key == NO_MARKERS else str(key).split("+")
+        if not str(name).strip() or any(item not in ids for item in positive) or mix_key(positive, ids) != key:
+            continue
+        count = int((keys == key).sum())
+        rows.append(
+            {
+                "name": str(name).strip(),
+                "numerator": " AND ".join(item if item in positive else f"NOT {item}" for item in ids),
+                "denominator": "all_objects",
+                "count": count,
+                "denominator_count": len(counted),
+                "n_unmeasured": n_unmeasured,
+                "percent": _percent(count, len(counted)) if len(counted) else float("nan"),
+            }
+        )
+    return rows
+
+
+def name_key(name: str) -> str:
+    """A class name as a column prefix: anything but letters, digits and ``_`` becomes ``_`` (as ``report_key``)."""
+
+    return re.sub(r"\W+", "_", str(name)).strip("_") or "class"
 
 
 def _table_image_id(table: pd.DataFrame) -> str | None:

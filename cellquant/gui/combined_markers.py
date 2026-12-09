@@ -11,14 +11,17 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 from qtpy.QtCore import Qt, QTimer
-from qtpy.QtGui import QColor
+from qtpy.QtGui import QColor, QPalette
 from qtpy.QtWidgets import (
     QColorDialog,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QPushButton,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -37,6 +40,10 @@ NONE_COLOR = "#8c8c8c"
 UNMEASURED = -1
 # Past this many markers only the overlaps found in the image are listed (6 markers: 57 overlaps).
 LIST_EVERY_MIX_UP_TO = 4
+# Shown in an empty Name cell; never saved as a name.
+NAME_PLACEHOLDER = "type a name"
+# Number keys of the classes set by hand in the Override calls window: the first nine classes.
+HAND_KEYS = 9
 
 
 def _settings():
@@ -134,9 +141,11 @@ def _positive(value) -> bool:
         return False
 
 
-def mix_rows(masks: np.ndarray, n_markers: int) -> list[tuple[int, int, float]]:
+def mix_rows(masks: np.ndarray, n_markers: int, exclusive: int = 0) -> list[tuple[int, int, float]]:
     """(mix, count, percent of measured counted objects) in the order they are listed: each marker
-    alone, the overlaps, negative for all, then not measured (when any)."""
+    alone, the overlaps, negative for all, then not measured (when any). ``exclusive``: the bits of
+    markers no object can share (classes set by hand that exclude each other); an overlap of two of
+    them is left out unless some object has it (old data)."""
 
     measured = masks[masks != UNMEASURED]
     total = len(measured)
@@ -144,6 +153,8 @@ def mix_rows(masks: np.ndarray, n_markers: int) -> list[tuple[int, int, float]]:
     overlaps = overlap_masks(n_markers)
     if n_markers > LIST_EVERY_MIX_UP_TO:
         overlaps = [mask for mask in overlaps if counts[mask]]
+    if exclusive:
+        overlaps = [mask for mask in overlaps if bin(mask & exclusive).count("1") < 2 or counts[mask]]
     order = [1 << bit for bit in range(n_markers)] + overlaps + [0]
     rows = [(mask, int(counts[mask]), 100.0 * counts[mask] / total if total else float("nan")) for mask in order]
     unmeasured = int((masks == UNMEASURED).sum())
@@ -216,6 +227,25 @@ class _MarkerRow(QGroupBox):
         self.counts.setText("Not measured in this image.")
 
 
+class _NameDelegate(QStyledItemDelegate):
+    """The Name column: grey "type a name" in an empty cell (drawn only, so it is never saved)."""
+
+    def paint(self, painter, option, index) -> None:
+        super().paint(painter, option, index)
+        if index.data() or not index.flags() & Qt.ItemIsEditable:
+            return
+        painter.save()
+        painter.setPen(option.palette.color(QPalette.Disabled, QPalette.Text))
+        painter.drawText(option.rect.adjusted(4, 0, -4, 0), int(Qt.AlignLeft | Qt.AlignVCenter), NAME_PLACEHOLDER)
+        painter.restore()
+
+    def createEditor(self, parent, option, index):  # noqa: N802 - Qt name
+        editor = super().createEditor(parent, option, index)
+        if isinstance(editor, QLineEdit):
+            editor.setPlaceholderText(NAME_PLACEHOLDER)
+        return editor
+
+
 class _OwnWindow(QWidget):
     """The view in a window of its own; closing it puts the view back in step 5."""
 
@@ -242,14 +272,18 @@ class _OwnWindow(QWidget):
 class CombinedMarkersView(QWidget):
     """Every marker's cutoff for the image shown, and how many objects have each mix of markers."""
 
-    COLUMNS = ("Show", "Color", "Objects", "Count", "%")
+    COLUMNS = ("Show", "Color", "Objects", "Name", "Count", "%")
+    NAME_COLUMN = 3
 
     def __init__(self, panel):
         super().__init__()
         self.panel = panel  # step 5's ReviewPanel: it sets the cutoffs and redraws
         self._ids: list[str] = []
+        self._image_id: str | None = None  # the image whose result is shown
         self._names: list[str] = []
+        self._hand: list[str] = []  # classes set by hand, in order: no cutoff, so no row of their own
         self._rows: dict[str, _MarkerRow] = {}
+        self._hand_lines: dict[str, tuple[QLabel, QLabel]] = {}  # class id -> (color chip, "N objects")
         self._hidden: set[str] = set()  # mix keys unticked under Show (this session)
         self._table_masks: list[int] = []
         self._window: _OwnWindow | None = None
@@ -267,16 +301,24 @@ class CombinedMarkersView(QWidget):
         layout.addLayout(top)
         self.rows_box = QVBoxLayout()
         layout.addLayout(self.rows_box)
+        layout.addWidget(self._hand_box())
         self.table = QTableWidget(0, len(self.COLUMNS))
         self.table.setHorizontalHeaderLabels(list(self.COLUMNS))
+        self.table.horizontalHeaderItem(self.NAME_COLUMN).setToolTip(
+            "A name for this kind of object, used in the tables of step 6 and in exports. Leave empty to keep the wording on the left."
+        )
         self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        # Only the Name cells can be edited (their flags); a click on one starts editing (_cell_clicked).
+        self.table.setEditTriggers(QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed)
+        self.table.setItemDelegateForColumn(self.NAME_COLUMN, _NameDelegate(self.table))
         self.table.setSelectionMode(QTableWidget.NoSelection)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.setToolTip("Untick Show to hide those objects in the image. Click a color to change it.")
-        self.table.itemChanged.connect(self._show_ticked)
+        header.setSectionResizeMode(self.NAME_COLUMN, QHeaderView.Interactive)
+        self.table.setColumnWidth(self.NAME_COLUMN, 110)
+        self.table.setToolTip("Untick Show to hide those objects in the image. Click a color to change it. Click a name to type one.")
+        self.table.itemChanged.connect(self._item_changed)
         self.table.cellClicked.connect(self._cell_clicked)
         mixes = QLabel("Mixes of markers")
         mixes.setToolTip("Each object counts once, under the exact set of markers it is positive for.")
@@ -301,6 +343,27 @@ class CombinedMarkersView(QWidget):
         self._timer.setSingleShot(True)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._apply_pending)
+
+    def _hand_box(self) -> QGroupBox:
+        """Classes set by hand: no cutoff, so a line each (color, name, objects in it, number key) instead of a slider."""
+
+        self.hand_box = QGroupBox("Classes set by hand")
+        rows = QVBoxLayout(self.hand_box)
+        self.hand_lines = QGridLayout()
+        self.hand_lines.setColumnStretch(1, 1)
+        rows.addLayout(self.hand_lines)
+        note = QLabel("No cutoff: set by hand only.")
+        note.setWordWrap(True)
+        rows.addWidget(note)
+        line = QHBoxLayout()
+        self.hand_override = QPushButton("Override calls…")
+        self.hand_override.setToolTip("Select objects and put them in a class, or call them positive or negative by hand.")
+        self.hand_override.clicked.connect(lambda _checked=False: self.panel.shell.open_edit_cells())
+        line.addWidget(self.hand_override)
+        line.addStretch(1)
+        rows.addLayout(line)
+        self.hand_box.setVisible(False)
+        return self.hand_box
 
     # Cutoffs --------------------------------------------------------------------------------
 
@@ -327,11 +390,18 @@ class CombinedMarkersView(QWidget):
         ids = [item.id for item in classifications]
         shown = controller.marker_names()  # a marker follows its channel when the user renames it
         names = [shown.get(item.id, item.name) for item in classifications]
-        if ids != self._ids or names != self._names:
-            self._build_rows(classifications, names)
-        image_id = result.provenance["image_id"]
+        hand = recipe.hand_class_ids()
+        if ids != self._ids or names != self._names or hand != self._hand:
+            self._build_rows(classifications, names, hand)
+        image_id = self._image_id = result.provenance["image_id"]
         percent_ids = {m.id for m in recipe.measurements if m.statistic == "percent_above"}
+        in_class = {row["id"]: row["counts"].get(image_id, 0) for row in controller.hand_classes()}
+        for identifier, (_chip, count) in self._hand_lines.items():
+            number = int(in_class.get(identifier, 0))
+            count.setText(f"{number} object{'s' if number != 1 else ''}")
         for classification in classifications:
+            if classification.id in self._hand_lines:
+                continue  # no cutoff, no slider
             row = self._rows[classification.id]
             if classification.measurement not in result.objects.columns:
                 row.show_unmeasured()
@@ -350,6 +420,9 @@ class CombinedMarkersView(QWidget):
         """Each marker's histogram in that marker's color above the cutoff, grey below."""
 
         for bit, identifier in enumerate(self._ids):
+            if identifier in self._hand_lines:
+                self._hand_lines[identifier][0].setStyleSheet(f"background: {mix_color(1 << bit, self._ids)}; border: 1px solid #555;")
+                continue
             histogram = self._rows[identifier].histogram
             histogram.colors = (mix_color(1 << bit, self._ids), mix_color(0, self._ids))
             histogram.update()
@@ -360,27 +433,58 @@ class CombinedMarkersView(QWidget):
         for row in self._rows.values():
             row.show_unmeasured()
             row.counts.setText("Not run yet.")
+        for _chip, count in self._hand_lines.values():
+            count.setText("—")
         self._table_masks = []
         self.table.setRowCount(0)
         self.total.setText("")
 
-    def _build_rows(self, classifications, names: list[str]) -> None:
-        while self.rows_box.count():
-            widget = self.rows_box.takeAt(0).widget()
-            if widget is not None:
-                widget.deleteLater()
+    def _build_rows(self, classifications, names: list[str], hand: list[str] | None = None) -> None:
+        for box in (self.rows_box, self.hand_lines):
+            while box.count():
+                widget = box.takeAt(0).widget()
+                if widget is not None:
+                    widget.deleteLater()
         self._ids = [item.id for item in classifications]
         self._names = list(names)
+        self._hand = list(hand or [])
         self._rows = {}
+        self._hand_lines = {}
         for classification, name in zip(classifications, names, strict=True):
+            if classification.id in self._hand:
+                line = len(self._hand_lines)
+                chip = QLabel("")
+                chip.setFixedSize(14, 14)
+                count = QLabel("")
+                key = QLabel(f"key {line + 1}" if line < HAND_KEYS else "")
+                key.setToolTip("Press this number in the Override calls window to put the selected objects in this class.")
+                self.hand_lines.addWidget(chip, line, 0)
+                self.hand_lines.addWidget(QLabel(name), line, 1)
+                self.hand_lines.addWidget(count, line, 2)
+                self.hand_lines.addWidget(key, line, 3)
+                self._hand_lines[classification.id] = (chip, count)
+                continue
             row = _MarkerRow(self, classification.id, name)
             self._rows[classification.id] = row
             self.rows_box.addWidget(row)
+        self.hand_box.setVisible(bool(self._hand_lines))
+
+    def _exclusive_bits(self) -> int:
+        """The bits of the classes set by hand when an object can be in only one of them (else 0)."""
+
+        controller = self.panel.shell.controller
+        if controller is None or controller.recipe.hand_classes_overlap or len(self._hand) < 2:
+            return 0
+        return sum(1 << bit for bit, identifier in enumerate(self._ids) if identifier in self._hand)
+
+    def _positive_ids(self, mask: int) -> list[str]:
+        return [self._ids[bit] for bit in range(len(self._ids)) if mask >> bit & 1]
 
     def _show_table(self, result) -> None:
         _object_ids, masks = object_mixes(result.objects, self._ids)
-        rows = mix_rows(masks, len(self._ids))
+        rows = mix_rows(masks, len(self._ids), self._exclusive_bits())
         self._table_masks = [mask for mask, _count, _percent in rows]
+        controller = self.panel.shell.controller
         table = self.table
         table.blockSignals(True)
         table.setRowCount(len(rows))
@@ -402,7 +506,18 @@ class CombinedMarkersView(QWidget):
             share = QTableWidgetItem("—" if percent != percent else f"{percent:.1f}%")
             for item in (number, share):
                 item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            for column, item in enumerate((show, swatch, name, number, share)):
+            for item in (swatch, name, number, share):
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+            # The name the user gave this mix (from the settings, so the same on every image).
+            given = "" if mask == UNMEASURED or controller is None else controller.mix_name(self._positive_ids(mask))
+            label = QTableWidgetItem(given)
+            label.setData(Qt.UserRole, given)
+            if mask == UNMEASURED:
+                label.setFlags(Qt.ItemIsEnabled)
+            else:
+                label.setFlags(Qt.ItemIsEnabled | Qt.ItemIsEditable)
+                label.setToolTip("A name for this kind of object, used in the tables of step 6 and in exports.")
+            for column, item in enumerate((show, swatch, name, label, number, share)):
                 table.setItem(index, column, item)
         table.blockSignals(False)
         # As tall as its rows: no empty space under a short list.
@@ -438,6 +553,48 @@ class CombinedMarkersView(QWidget):
                 codes[masks == mask] = 0
         return object_ids, codes
 
+    def _item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() == self.NAME_COLUMN:
+            self._name_edited(item)
+        else:
+            self._show_ticked(item)
+
+    def _name_edited(self, item: QTableWidgetItem) -> None:
+        """A name typed for a mix: saved in the settings at once; a name another mix has is refused."""
+
+        from cellquant.errors import CellQuantError
+
+        row = item.row()
+        controller = self.panel.shell.controller
+        old = str(item.data(Qt.UserRole) or "")
+        if controller is None or row >= len(self._table_masks) or self._table_masks[row] == UNMEASURED:
+            return
+        text = " ".join(item.text().split())
+        if text == old:
+            self._set_name_text(item, old)  # only spaces changed
+            return
+        positive = self._positive_ids(self._table_masks[row])
+        try:
+            controller.set_mix_name(positive, text)
+        except CellQuantError as exc:
+            self._set_name_text(item, old)
+            self.panel.shell.message(str(exc))
+            return
+        controller.save()
+        self._set_name_text(item, controller.mix_name(positive))
+        result = controller.last_results.get(self._image_id)
+        if result is not None:
+            shell = self.panel.shell  # step 6 lists the kinds of object under their names
+            shell._results_panel.show_result(result)
+            shell._results_summary.show_result(result, controller.recipe)
+
+    def _set_name_text(self, item: QTableWidgetItem, text: str) -> None:
+        self.table.blockSignals(True)
+        item.setText(text)
+        item.setData(Qt.UserRole, text)
+        self.table.blockSignals(False)
+        self.table.viewport().update()
+
     def _show_ticked(self, item: QTableWidgetItem) -> None:
         if item.column() != 0 or item.row() >= len(self._table_masks):
             return
@@ -449,6 +606,11 @@ class CombinedMarkersView(QWidget):
         self.panel.redraw()
 
     def _cell_clicked(self, row: int, column: int) -> None:
+        if column == self.NAME_COLUMN:
+            item = self.table.item(row, column)
+            if item is not None and item.flags() & Qt.ItemIsEditable:
+                self.table.editItem(item)
+            return
         if column != 1 or row >= len(self._table_masks) or self._table_masks[row] == UNMEASURED:
             return
         mask = self._table_masks[row]

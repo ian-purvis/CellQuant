@@ -67,7 +67,7 @@ def test_edit_cells_window(tmp_path: Path, open_window):  # noqa: F811
     # The dim object called positive: counts and overlay follow, the cutoff does not move.
     _click(window, viewer, data, (45.0, 45.0))
     assert window.selected_table.rowCount() == len(controller.recipe.classifications)
-    window.positive_button.click()
+    window.marker_buttons["class_a"][0].click()  # Positive, in the row of the marker shown
     _events(0.2)
     assert controller.cell_calls(image_id, "class_a") == {2: True}
     assert controller.recipe.classifications[0].threshold_for(image_id) == 200
